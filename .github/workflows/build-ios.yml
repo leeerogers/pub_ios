@@ -22,6 +22,15 @@ on:
         required: false
         type: string
         default: "1.0.0"
+      runner_label:
+        description: "GitHub Hosted macOS Runner (macos-15-intel avoids arm64 queue congestion)"
+        required: false
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-latest
+        default: macos-15-intel
 
 concurrency:
   group: build-concord-ios-${{ github.ref }}
@@ -33,7 +42,7 @@ permissions:
 jobs:
   build-ios:
     name: Build Concord iOS (${{ inputs.distribution_mode || 'unsigned' }})
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner_label || 'macos-15-intel' }}
     timeout-minutes: 75
 
     steps:
