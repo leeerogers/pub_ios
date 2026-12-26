@@ -1,10 +1,9 @@
 import Foundation
 
 /// Composes the final Clash/Mihomo YAML profile applied by Concord's engine:
-/// 1. Strips host-owned keys (`external-controller`, `secret`, `external-controller-cors`, `external-ui`, `external-ui-name`)
-///    as required by Concord's embedding contract.
-/// 2. Optionally replaces the top-level `mitm:` section with the UI-managed MITM configuration and installed
-///    Surge (`.sgmodule`), Loon (`.plugin`), Quantumult X, or Stash (`.stoverride`) modules.
+/// 1. Strips host-owned keys (`external-controller`, `secret`, `external-controller-cors`, `external-ui`, `external-ui-name`).
+/// 2. Optionally synthesizes the top-level `mitm:` section with installed Surge/Loon/QX/Stash modules.
+/// 3. Optionally synthesizes the top-level `mesh:` (`mesh.tailscale`) section for Tailnet membership.
 enum ProfileComposer {
     private static let hostOwnedTopKeys: Set<String> = [
         "external-controller",
@@ -23,6 +22,7 @@ enum ProfileComposer {
         enableIPv6: Bool,
         mitm: ManagedMitmSettings,
         modules: [InstalledSurgeModule],
+        tailscale: ManagedTailscaleSettings,
         systemVersionString: String
     ) -> String {
         var keysToRemove = hostOwnedTopKeys
@@ -30,6 +30,9 @@ enum ProfileComposer {
         keysToRemove.insert("ipv6")
         if mitm.overrideProfileMitm {
             keysToRemove.insert("mitm")
+        }
+        if tailscale.overrideProfileMesh {
+            keysToRemove.insert("mesh")
         }
 
         let cleanedBody = stripTopLevelKeys(from: baseYAML, keysToRemove: keysToRemove)
@@ -41,6 +44,10 @@ enum ProfileComposer {
             if !out.hasSuffix("\n") {
                 out.append("\n")
             }
+        }
+
+        if tailscale.overrideProfileMesh && tailscale.enabled {
+            out.append(renderMeshSection(tailscale: tailscale))
         }
 
         if mitm.overrideProfileMitm {
@@ -59,8 +66,18 @@ enum ProfileComposer {
         return out
     }
 
-    /// Removes specified top-level mapping keys (column 0 `key:` entries) and their indented block children
-    /// while leaving every other section (`proxies`, `proxy-groups`, `proxy-providers`, `dns`, `rules`, anchors) untouched.
+    static func resolvedTailscaleInboundTCPPorts(
+        tailscale: ManagedTailscaleSettings,
+        mcp: ManagedMcpSettings
+    ) -> [Int] {
+        guard tailscale.enabled else { return [] }
+        var set = Set(tailscale.extraInboundTCPPorts.filter { (2...65535).contains($0) })
+        if mcp.enabled && mcp.allowPeerAccess && mcp.exposeToTailnet && mcp.port > 1 {
+            set.insert(Int(mcp.port))
+        }
+        return set.sorted()
+    }
+
     static func stripTopLevelKeys(from yaml: String, keysToRemove: Set<String>) -> String {
         let normalized = yaml.replacingOccurrences(of: "\r\n", with: "\n")
         let lines = normalized.components(separatedBy: "\n")
@@ -87,7 +104,6 @@ enum ProfileComposer {
                     continue
                 }
                 if trimmed.hasPrefix("-") {
-                    // Sequence item at column 0 belongs to the preceding top-level key
                     if !skippingBlock {
                         result.append(line)
                     }
@@ -126,6 +142,37 @@ enum ProfileComposer {
             .trimmingCharacters(in: .whitespaces)
             .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
         return rawKey.isEmpty ? nil : rawKey
+    }
+
+    private static func renderMeshSection(tailscale: ManagedTailscaleSettings) -> String {
+        var s = "mesh:\n"
+        s += "  tailscale:\n"
+        s += "    enable: true\n"
+        let cleanHost = tailscale.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanHost.isEmpty {
+            s += "    hostname: \(jsonQuoted(cleanHost))\n"
+        }
+        let cleanKey = tailscale.authKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanKey.isEmpty {
+            s += "    auth-key: \(jsonQuoted(cleanKey))\n"
+        }
+        let cleanControl = tailscale.controlURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanControl.isEmpty {
+            s += "    control-url: \(jsonQuoted(cleanControl))\n"
+        }
+        s += "    state-dir: \"tailscale\"\n"
+        s += "    ephemeral: \(tailscale.ephemeral ? "true" : "false")\n"
+        s += "    accept-routes: \(tailscale.acceptRoutes ? "true" : "false")\n"
+        let cleanExit = tailscale.exitNode.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanExit.isEmpty {
+            s += "    exit-node: \(jsonQuoted(cleanExit))\n"
+            s += "    exit-node-allow-lan-access: \(tailscale.exitNodeAllowLANAccess ? "true" : "false")\n"
+        }
+        let cleanDialer = tailscale.dialerProxy.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanDialer.isEmpty && cleanDialer.uppercased() != "TAILSCALE" {
+            s += "    dialer-proxy: \(jsonQuoted(cleanDialer))\n"
+        }
+        return s
     }
 
     private static func renderMitmSection(
@@ -177,7 +224,6 @@ enum ProfileComposer {
         return s
     }
 
-    /// Produces a YAML 1.2 / JSON double-quoted scalar safely escaping newlines, quotes, backslashes, and control bytes.
     static func jsonQuoted(_ text: String) -> String {
         if let data = try? JSONEncoder().encode(text),
            let encoded = String(data: data, encoding: .utf8) {

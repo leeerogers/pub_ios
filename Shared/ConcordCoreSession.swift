@@ -1,5 +1,6 @@
 import ConcordCore
 import CryptoKit
+import Darwin
 import Foundation
 
 enum ConcordCoreError: LocalizedError {
@@ -58,8 +59,6 @@ private func concordReleaseTrampoline(context: UnsafeMutableRawPointer?) {
     Unmanaged<CallbackBox>.fromOpaque(context).release()
 }
 
-/// Manages the single per-process Concord Rust core (`concord_start`) and an in-process JSON-RPC 2.0 session
-/// (`concord_open_callback`) supporting both unary calls and credit-paced stream subscriptions.
 final class ConcordCoreSession {
     static let shared = ConcordCoreSession()
 
@@ -78,14 +77,42 @@ final class ConcordCoreSession {
 
     private init() {}
 
-    /// Starts the in-process Concord engine if not already running, opens a callback session,
-    /// performs `core.hello`, and runs `core.init` on `homeURL`.
+    /// Configures on-demand loading for the signed `ConcordTsnet.framework` embedded inside the main app bundle,
+    /// along with strict Go runtime memory caps (`GOGC=25`, `GOMEMLIMIT=14MiB`) for iOS's 50 MB PacketTunnel ceiling.
+    private static func configureTailscaleEnvironmentOnce() {
+        struct Holder {
+            static let configured: Bool = {
+                setenv("GOGC", "25", 1)
+                setenv("GOMEMLIMIT", "14MiB", 1)
+
+                let bundleURL = Bundle.main.bundleURL
+                let candidates: [URL] = [
+                    // From PacketTunnel.appex (`Concord.app/PlugIns/PacketTunnel.appex` -> `Concord.app/Frameworks/...`)
+                    bundleURL
+                        .deletingLastPathComponent()
+                        .deletingLastPathComponent()
+                        .appendingPathComponent("Frameworks/ConcordTsnet.framework/ConcordTsnet"),
+                    // From main app (`Concord.app/Frameworks/...`)
+                    bundleURL
+                        .appendingPathComponent("Frameworks/ConcordTsnet.framework/ConcordTsnet")
+                ]
+                for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+                    setenv("CONCORD_TSNET_LIB", url.path, 1)
+                    break
+                }
+                return true
+            }()
+        }
+        _ = Holder.configured
+    }
+
     func ensureInitialized(
         homeURL: URL,
         workerThreads: UInt32 = 2,
         memoryLimitBytes: UInt64 = 0,
         memorySafetyMarginBytes: UInt64 = 0
     ) async throws {
+        Self.configureTailscaleEnvironmentOnce()
         try FileManager.default.createDirectory(at: homeURL, withIntermediateDirectories: true)
 
         var options = ConcordIosOptions(
@@ -120,7 +147,7 @@ final class ConcordCoreSession {
         if needsHello {
             let helloParams: [String: Any] = [
                 "protocol": ["min": 1, "max": 1],
-                "client": ["name": "Concord-iOS", "version": "1.0.0"]
+                "client": ["name": "Concord-iOS", "version": "1.1.0"]
             ]
             _ = try await callRaw(method: "core.hello", paramsObject: helloParams)
         }
@@ -140,7 +167,6 @@ final class ConcordCoreSession {
         concord_memory_pressure(level)
     }
 
-    /// Duplicates `utunFd` so `NEPacketTunnelProvider` retains its descriptor and hands the duplicate to Concord.
     func adoptDuplicatedTunDescriptor(_ utunFd: Int32) throws -> UInt64 {
         let duplicated = Darwin.dup(utunFd)
         guard duplicated >= 0 else {
@@ -180,7 +206,6 @@ final class ConcordCoreSession {
         _ = try await callRaw(method: method, paramsObject: paramsObject, timeoutSeconds: timeoutSeconds)
     }
 
-    /// Forwards a raw JSON-RPC payload (`method` + `params`) and returns the raw `result` JSON bytes.
     func callRaw(
         method: String,
         paramsObject: Any = [String: Any](),
@@ -296,7 +321,6 @@ final class ConcordCoreSession {
 
     // MARK: - High-Level Profile & MITM Helpers
 
-    /// Writes `yamlText` into `<home>/active-profile.yaml` and calls `config.apply` with SHA-256 verification.
     func applyWholeProfile(
         homeURL: URL,
         yamlText: String,
@@ -304,7 +328,8 @@ final class ConcordCoreSession {
         mitmCapture: Bool,
         mitmTrustedCaFingerprint: String?,
         testURL: String,
-        delayTestTimeoutMs: Int
+        delayTestTimeoutMs: Int,
+        tailscaleInboundTCPPorts: [Int] = []
     ) async throws -> ConcordConfigApplyResult {
         let fileURL = homeURL.appendingPathComponent("active-profile.yaml")
         let utf8 = Data(yamlText.utf8)
@@ -321,14 +346,22 @@ final class ConcordCoreSession {
             options["mitmTrustedCa"] = fp
         }
 
+        var whole: [String: Any] = [
+            "path": fileURL.path,
+            "sha256": digest,
+            "selection": selections,
+            "options": options
+        ]
+        if !tailscaleInboundTCPPorts.isEmpty {
+            whole["tailscaleInbound"] = [
+                "tcp": tailscaleInboundTCPPorts,
+                "udp": [Int]()
+            ]
+        }
+
         let params: [String: Any] = [
             "source": [
-                "whole": [
-                    "path": fileURL.path,
-                    "sha256": digest,
-                    "selection": selections,
-                    "options": options
-                ]
+                "whole": whole
             ]
         ]
         return try await call(method: "config.apply", paramsObject: params, timeoutSeconds: 30)
@@ -352,7 +385,6 @@ final class ConcordCoreSession {
             return
         }
 
-        // Stream notification: {"jsonrpc":"2.0","method":"$/event","params":{"sub":1,"seq":2,"data":[...]}}
         if let method = root["method"] as? String, method == "$/event",
            let params = root["params"] as? [String: Any],
            let subNum = params["sub"] as? NSNumber {
@@ -377,7 +409,6 @@ final class ConcordCoreSession {
             return
         }
 
-        // Unary / Stream initial reply: {"jsonrpc":"2.0","id":1,"result":...} or {"error":...}
         guard let idNum = root["id"] as? NSNumber else { return }
         let reqId = idNum.int64Value
 

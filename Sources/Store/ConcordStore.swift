@@ -1,11 +1,41 @@
 import Combine
+import Darwin
 import Foundation
 import NetworkExtension
+import Security
 import UIKit
+
+enum ConcordTab: Int, Hashable {
+    case home = 0
+    case policy = 1
+    case requests = 2
+    case more = 3
+}
+
+enum RequestsSubTab: String, CaseIterable {
+    case connections = "活跃连接"
+    case captures = "HTTP 抓包"
+    case logs = "内核日志"
+}
+
+enum MoreRoute: Hashable {
+    case profiles
+    case modules
+    case mitm
+    case tailscale
+    case mcp
+    case networkStack
+}
 
 @MainActor
 final class ConcordStore: ObservableObject {
-    // MARK: - Published State
+    // MARK: - Navigation State
+
+    @Published var selectedTab: ConcordTab = .home
+    @Published var requestsSubTab: RequestsSubTab = .connections
+    @Published var moreNavigationPath: [MoreRoute] = []
+
+    // MARK: - Published Runtime State
 
     @Published var vpnStatus: NEVPNStatus = .invalid
     @Published var isBusy: Bool = false
@@ -23,12 +53,21 @@ final class ConcordStore: ObservableObject {
     @Published var moduleStatuses: [String: ConcordMitmModuleStatus] = [:]
     @Published var mitmCaptureAnswer: ConcordMitmQueryAnswer?
 
+    @Published var tailscaleSettings = ManagedTailscaleSettings()
+    @Published var tailscaleStatus: ConcordMeshStatus?
+    @Published var peerPingResults: [String: ConcordMeshPingResult] = [:]
+
+    @Published var mcpSettings = ManagedMcpSettings()
+
     @Published var proxyGroups: ConcordProxyGroups?
     @Published var nodeDelays: [String: Int] = [:]
     @Published var testingGroupNames: Set<String> = []
     @Published var providers: [ConcordProviderInfo] = []
+    @Published var outboundIpProbe: ConcordOutboundIpResult?
 
     @Published var runtimeSnapshot: TunnelIPC.RuntimeSnapshot?
+    @Published var downRateHistory: [Int64] = Array(repeating: 0, count: 36)
+    @Published var upRateHistory: [Int64] = Array(repeating: 0, count: 36)
 
     static var tunnelBundleIdentifier: String {
         let base = Bundle.main.bundleIdentifier ?? "app.concord.ios"
@@ -70,13 +109,13 @@ final class ConcordStore: ObservableObject {
 
     var statusTitle: String {
         switch vpnStatus {
-        case .invalid: return "未配置隧道"
-        case .disconnected: return "未连接"
-        case .connecting: return "正在启动内核…"
-        case .connected: return "隧道运行中"
-        case .reasserting: return "网络重连中…"
-        case .disconnecting: return "正在断开…"
-        @unknown default: return "未知状态"
+        case .invalid: return "未初始化"
+        case .disconnected: return "已停止"
+        case .connecting: return "启动中…"
+        case .connected: return "运行中"
+        case .reasserting: return "重连中…"
+        case .disconnecting: return "停止中…"
+        @unknown default: return "未知"
         }
     }
 
@@ -108,6 +147,11 @@ final class ConcordStore: ObservableObject {
         pollingTask?.cancel()
     }
 
+    func navigateToMore(_ route: MoreRoute) {
+        selectedTab = .more
+        moreNavigationPath = [route]
+    }
+
     // MARK: - Persistence
 
     private struct PersistedBundle: Codable {
@@ -117,6 +161,8 @@ final class ConcordStore: ObservableObject {
         var networkOptions: TunnelNetworkOptions
         var mitmSettings: ManagedMitmSettings
         var modules: [InstalledSurgeModule]
+        var tailscaleSettings: ManagedTailscaleSettings?
+        var mcpSettings: ManagedMcpSettings?
     }
 
     private var stateFileURL: URL {
@@ -132,6 +178,12 @@ final class ConcordStore: ObservableObject {
             networkOptions = decoded.networkOptions
             mitmSettings = decoded.mitmSettings
             modules = decoded.modules
+            if let ts = decoded.tailscaleSettings {
+                tailscaleSettings = ts
+            }
+            if let mcp = decoded.mcpSettings {
+                mcpSettings = mcp
+            }
         } else {
             profiles = [.builtInDefault]
             activeProfileId = profiles.first?.id
@@ -145,7 +197,9 @@ final class ConcordStore: ObservableObject {
             proxySelections: proxySelections,
             networkOptions: networkOptions,
             mitmSettings: mitmSettings,
-            modules: modules
+            modules: modules,
+            tailscaleSettings: tailscaleSettings,
+            mcpSettings: mcpSettings
         )
         if let data = try? JSONEncoder().encode(bundle) {
             try? data.write(to: stateFileURL, options: .atomic)
@@ -171,7 +225,7 @@ final class ConcordStore: ObservableObject {
                 await generateOrRotateMitmCA(silent: true)
             }
         } catch {
-            // Non-fatal on launch; reported if user interacts with inspector features.
+            // Non-fatal on launch.
         }
     }
 
@@ -286,7 +340,6 @@ final class ConcordStore: ObservableObject {
         tunnelManager?.connection.stopVPNTunnel()
     }
 
-    /// Persists the updated configuration into `NETunnelProviderProtocol` AND hot-reloads the running extension without dropping the tunnel.
     func hotReloadTunnelIfConnected() async {
         saveState()
         let launchConfig = makeLaunchConfiguration()
@@ -317,7 +370,12 @@ final class ConcordStore: ObservableObject {
             enableIPv6: networkOptions.enableIPv6,
             mitm: mitmSettings,
             modules: modules,
+            tailscale: tailscaleSettings,
             systemVersionString: sysVer
+        )
+        let inboundPorts = ProfileComposer.resolvedTailscaleInboundTCPPorts(
+            tailscale: tailscaleSettings,
+            mcp: mcpSettings
         )
         return TunnelIPC.LaunchConfiguration(
             profileName: activeProfile.name,
@@ -325,7 +383,10 @@ final class ConcordStore: ObservableObject {
             selections: proxySelections,
             networkOptions: networkOptions,
             mitmCapture: mitmSettings.enableCapture,
-            caFingerprint: mitmSettings.caFingerprint.isEmpty ? nil : mitmSettings.caFingerprint
+            caFingerprint: mitmSettings.caFingerprint.isEmpty ? nil : mitmSettings.caFingerprint,
+            tailscaleEnabled: tailscaleSettings.overrideProfileMesh && tailscaleSettings.enabled,
+            tailscaleInboundTCPPorts: inboundPorts,
+            mcpSettings: mcpSettings
         )
     }
 
@@ -344,6 +405,9 @@ final class ConcordStore: ObservableObject {
             pollingTask?.cancel()
             pollingTask = nil
             runtimeSnapshot = nil
+            tailscaleStatus = nil
+            downRateHistory = Array(repeating: 0, count: 36)
+            upRateHistory = Array(repeating: 0, count: 36)
         }
     }
 
@@ -365,8 +429,197 @@ final class ConcordStore: ObservableObject {
         await refreshProxyGroups()
         await refreshProviders()
         await refreshModuleStatuses()
+        if tailscaleSettings.enabled {
+            await refreshTailscaleStatus()
+        }
         if mitmSettings.enableCapture {
             await refreshMitmCaptures()
+        }
+    }
+
+    // MARK: - Tailscale Mesh Operations
+
+    func refreshTailscaleStatus() async {
+        guard isConnected else {
+            tailscaleStatus = nil
+            return
+        }
+        if let st: ConcordMeshStatus = try? await callTunnelDecoded(
+            method: "mesh.status",
+            params: ["network": "tailscale"]
+        ) {
+            tailscaleStatus = st
+        }
+    }
+
+    func startTailscaleInteractiveLogin() async {
+        guard isConnected else {
+            errorMessage = "请先启动 Concord 隧道后再执行 Tailscale 交互式登录"
+            return
+        }
+        do {
+            _ = try await callTunnelRPC(method: "mesh.login", params: ["network": "tailscale"])
+            for _ in 0..<10 {
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                await refreshTailscaleStatus()
+                if let urlStr = tailscaleStatus?.login.url,
+                   !urlStr.isEmpty,
+                   let url = URL(string: urlStr) {
+                    await UIApplication.shared.open(url)
+                    return
+                }
+                if tailscaleStatus?.state == "running" {
+                    showBanner("Tailscale 已登录并在线")
+                    return
+                }
+            }
+            if let err = tailscaleStatus?.login.error, !err.isEmpty {
+                errorMessage = "获取登录链接失败：\(err)"
+            } else {
+                showBanner("正在向控制服务器申请登录链接，请稍后点刷新打开")
+            }
+        } catch {
+            errorMessage = "请求 Tailscale 登录失败：\(error.localizedDescription)"
+        }
+    }
+
+    func logoutTailscale() async {
+        guard isConnected else { return }
+        do {
+            _ = try await callTunnelRPC(method: "mesh.logout", params: ["network": "tailscale"])
+            await refreshTailscaleStatus()
+            showBanner("已登出当前 Tailscale 节点")
+        } catch {
+            errorMessage = "Tailscale 登出失败：\(error.localizedDescription)"
+        }
+    }
+
+    func pingTailscalePeer(address: String) async {
+        guard isConnected else { return }
+        do {
+            let res: ConcordMeshPingResult = try await callTunnelDecoded(
+                method: "mesh.ping",
+                params: [
+                    "network": "tailscale",
+                    "addr": address,
+                    "timeoutMs": 3000
+                ]
+            )
+            peerPingResults[address] = res
+            showBanner("Ping \(address): \(res.latencyMsString) (\(res.path.uppercased()))")
+        } catch {
+            errorMessage = "Tailscale Ping 失败：\(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - MCP Configuration Helpers
+
+    func generateRandomMcpApiKey() {
+        var bytes = [UInt8](repeating: 0, count: 24)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let token = Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        mcpSettings.apiKey = "ck_\(token.prefix(28))"
+        Task { await hotReloadTunnelIfConnected() }
+    }
+
+    var preferredMcpReachableHost: String {
+        if mcpSettings.allowPeerAccess {
+            if mcpSettings.exposeToTailnet,
+               let tsIP = runtimeSnapshot?.tailscaleBrief?.ipv4 ?? tailscaleStatus?.own?.primaryIPv4,
+               !tsIP.isEmpty {
+                return tsIP
+            }
+            if let lanIP = Self.localWiFiIPv4Address() {
+                return lanIP
+            }
+        }
+        return "127.0.0.1"
+    }
+
+    func buildMcpClientConfigJSON() -> String {
+        let url = "http://\(preferredMcpReachableHost):\(mcpSettings.port)/v1/mcp"
+        var serverEntry: [String: Any] = [
+            "type": "http",
+            "url": url
+        ]
+        let trimmedKey = mcpSettings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKey.isEmpty {
+            serverEntry["headers"] = [
+                "Authorization": "Bearer \(trimmedKey)"
+            ]
+        }
+        let root: [String: Any] = [
+            "mcpServers": [
+                "concord-ios": serverEntry
+            ]
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]),
+           let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return "{}"
+    }
+
+    static func localWiFiIPv4Address() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            let interface = current.pointee
+            if let addr = interface.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                let name = String(cString: interface.ifa_name)
+                if name == "en0" || name == "en1" {
+                    var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(
+                        addr,
+                        socklen_t(addr.pointee.sa_len),
+                        &hostname,
+                        socklen_t(hostname.count),
+                        nil,
+                        0,
+                        NI_NUMERICHOST
+                    ) == 0 {
+                        return String(cString: hostname)
+                    }
+                }
+            }
+            ptr = interface.ifa_next
+        }
+        return nil
+    }
+
+    // MARK: - Network Diagnostics Utilities
+
+    func flushDNSCache() async {
+        guard isConnected else { return }
+        do {
+            _ = try await callTunnelRPC(method: "dns.clearCache")
+            _ = try await callTunnelRPC(method: "dns.flushFakeIp")
+            showBanner("已清空 DNS 缓存与 Fake-IP 映射表")
+        } catch {
+            errorMessage = "清理 DNS 缓存失败：\(error.localizedDescription)"
+        }
+    }
+
+    func releaseEngineMemory() async {
+        guard isConnected else { return }
+        _ = try? await callTunnelRPC(method: "core.releaseMemory")
+        await pollRuntimeSnapshot()
+        showBanner("已执行无损内存页回收")
+    }
+
+    func probeOutboundIP() async {
+        guard isConnected else { return }
+        do {
+            let res: ConcordOutboundIpResult = try await callTunnelDecoded(method: "probe.outboundIp")
+            outboundIpProbe = res
+        } catch {
+            errorMessage = "探测出口 IP 失败：\(error.localizedDescription)"
         }
     }
 
@@ -496,6 +749,7 @@ final class ConcordStore: ObservableObject {
             enableIPv6: networkOptions.enableIPv6,
             mitm: mitmSettings,
             modules: modules,
+            tailscale: tailscaleSettings,
             systemVersionString: ProcessInfo.processInfo.operatingSystemVersionString
         )
         return try await ConcordCoreSession.shared.validateProfileText(homeURL: localCoreHomeURL, yamlText: composed)
@@ -520,7 +774,6 @@ final class ConcordStore: ObservableObject {
             )
         }
 
-        // If the remote URL returned Base64 share links instead of YAML, convert via Concord's native `convert.subscription`.
         if !text.contains("proxies:") && !text.contains("proxy-providers:") && !text.contains("rules:") {
             try? await ConcordCoreSession.shared.ensureInitialized(homeURL: localCoreHomeURL, workerThreads: 1)
             if let convertedRaw = try? await ConcordCoreSession.shared.callRaw(
@@ -911,6 +1164,16 @@ final class ConcordStore: ObservableObject {
             return
         }
         runtimeSnapshot = snap
+
+        var nextDown = downRateHistory
+        nextDown.append(snap.traffic.down)
+        if nextDown.count > 36 { nextDown.removeFirst(nextDown.count - 36) }
+        downRateHistory = nextDown
+
+        var nextUp = upRateHistory
+        nextUp.append(snap.traffic.up)
+        if nextUp.count > 36 { nextUp.removeFirst(nextUp.count - 36) }
+        upRateHistory = nextUp
     }
 
     private func callTunnelDecoded<T: Decodable>(method: String, params: [String: Any] = [:]) async throws -> T {

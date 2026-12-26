@@ -1,9 +1,6 @@
 import Compression
 import Foundation
 
-/// Wire payloads shared between the main Concord SwiftUI app and `PacketTunnelProvider`
-/// over `NETunnelProviderProtocol.providerConfiguration` (cold-start persistence) and
-/// `NETunnelProviderSession.sendProviderMessage` (live zero-downtime RPC & telemetry).
 enum TunnelIPC {
     static let providerConfigPayloadKey = "concord_payload_lzfse"
 
@@ -14,6 +11,9 @@ enum TunnelIPC {
         var networkOptions: TunnelNetworkOptions
         var mitmCapture: Bool
         var caFingerprint: String?
+        var tailscaleEnabled: Bool
+        var tailscaleInboundTCPPorts: [Int]
+        var mcpSettings: ManagedMcpSettings
     }
 
     struct RuntimeSnapshot: Codable, Equatable {
@@ -26,19 +26,17 @@ enum TunnelIPC {
         var activeConnections: [ConcordConnectionItem]
         var recentLogs: [ConcordLogEntry]
         var warnings: [ConcordWarning]
+        var tailscaleBrief: TailscaleRuntimeBrief?
+        var mcpListeningEndpoint: String?
+        var mcpCallCount: Int
         var lastError: String?
     }
 
     enum AppRequest: Codable {
-        /// Fetch real-time memory, traffic, open connections, logs, and warnings from the extension.
         case snapshot
-        /// Hot-reload a newly composed YAML profile (e.g. toggled MITM, Surge module, or profile switch).
         case reloadConfig(LaunchConfiguration)
-        /// Forward an arbitrary JSON-RPC 2.0 request to the live Concord core inside `PacketTunnel`.
         case rpc(method: String, paramsJSON: Data)
-        /// Sync `ca.crt` + `ca.key` from the shared Keychain into the running tunnel core.
         case reloadMitmCA
-        /// Clear buffered log entries held by `PacketTunnelProvider`.
         case clearLogs
     }
 
@@ -55,8 +53,6 @@ enum TunnelIPC {
             AppResponse(ok: false, error: message, payload: nil)
         }
     }
-
-    // MARK: - Compression for `providerConfiguration`
 
     static func encodeLaunchConfig(_ config: LaunchConfiguration) throws -> Data {
         let json = try JSONEncoder().encode(config)

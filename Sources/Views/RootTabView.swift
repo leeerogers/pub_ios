@@ -29,42 +29,36 @@ enum ByteFormatter {
     }
 }
 
+/// Surge 6-inspired 4-tab layout: 首页 (Home) · 策略 (Policy) · 请求 (Requests) · 更多 (More)
 struct RootTabView: View {
     @EnvironmentObject private var store: ConcordStore
-    @State private var selectedTab: Int = 0
 
     var body: some View {
         ZStack(alignment: .top) {
-            TabView(selection: $selectedTab) {
-                DashboardView(selectedTab: $selectedTab)
+            TabView(selection: $store.selectedTab) {
+                DashboardView()
                     .tabItem {
-                        Label("隧道", systemImage: "bolt.shield.fill")
+                        Label("首页", systemImage: "gauge.with.dots.needle.33percent")
                     }
-                    .tag(0)
+                    .tag(ConcordTab.home)
 
                 ProxiesView()
                     .tabItem {
-                        Label("策略", systemImage: "point.3.connected.trianglepath.dotted")
+                        Label("策略", systemImage: "arrow.triangle.branch")
                     }
-                    .tag(1)
-
-                MitmModulesView()
-                    .tabItem {
-                        Label("模块", systemImage: "wand.and.stars")
-                    }
-                    .tag(2)
-
-                ProfilesView()
-                    .tabItem {
-                        Label("配置", systemImage: "doc.text.fill")
-                    }
-                    .tag(3)
+                    .tag(ConcordTab.policy)
 
                 ActivityView()
                     .tabItem {
-                        Label("活动", systemImage: "waveform.path.ecg")
+                        Label("请求", systemImage: "waveform.path.ecg")
                     }
-                    .tag(4)
+                    .tag(ConcordTab.requests)
+
+                MoreToolboxView()
+                    .tabItem {
+                        Label("更多", systemImage: "square.grid.2x2.fill")
+                    }
+                    .tag(ConcordTab.more)
             }
 
             if let banner = store.bannerMessage {

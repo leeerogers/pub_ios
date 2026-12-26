@@ -11,15 +11,48 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var openConnections: [UInt64: ConcordConnectionItem] = [:]
     private var recentLogs: [ConcordLogEntry] = []
     private var latestWarnings: [ConcordWarning] = []
+    private var latestTailscaleBrief: TailscaleRuntimeBrief?
+    private var isTailscaleConfigured = false
     private var lastRuntimeError: String?
 
     private var trafficSub: ConcordCoreSession.StreamSubscription?
     private var connectionSub: ConcordCoreSession.StreamSubscription?
     private var logSub: ConcordCoreSession.StreamSubscription?
+    private var meshSub: ConcordCoreSession.StreamSubscription?
 
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var pathMonitor: NWPathMonitor?
     private let monitorQueue = DispatchQueue(label: "app.concord.ios.tunnel.monitor")
+
+    private lazy var mcpServer: TunnelMcpServer = {
+        TunnelMcpServer(
+            hostContext: .init(
+                snapshotProvider: { [weak self] in
+                    self?.buildRuntimeSnapshot() ?? TunnelIPC.RuntimeSnapshot(
+                        pid: 0,
+                        uptimeSeconds: 0,
+                        memoryFootprintMB: 0,
+                        memoryLimitMB: 50,
+                        traffic: ConcordTrafficSample(),
+                        openConnectionCount: 0,
+                        activeConnections: [],
+                        recentLogs: [],
+                        warnings: [],
+                        tailscaleBrief: nil,
+                        mcpListeningEndpoint: nil,
+                        mcpCallCount: 0,
+                        lastError: nil
+                    )
+                },
+                clearLogs: { [weak self] in
+                    guard let self else { return }
+                    self.stateLock.lock()
+                    self.recentLogs.removeAll()
+                    self.stateLock.unlock()
+                }
+            )
+        )
+    }()
 
     private let maxBufferedLogs = 300
 
@@ -35,10 +68,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         openConnections.removeAll()
         recentLogs.removeAll()
         latestWarnings.removeAll()
+        latestTailscaleBrief = nil
+        isTailscaleConfigured = false
         lastRuntimeError = nil
         stateLock.unlock()
 
-        // Capture physical network DNS servers BEFORE applying tunnel DNS settings.
         let physicalResolvers = Self.readSystemDNSResolvers()
 
         guard let launchConfig = loadLaunchConfiguration(options: options) else {
@@ -65,6 +99,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         launchConfig: launchConfig,
                         physicalResolvers: physicalResolvers
                     )
+                    self.mcpServer.apply(settings: launchConfig.mcpSettings)
                     self.installMemoryPressureObserver()
                     self.installNetworkPathObserver()
                     completionHandler(nil)
@@ -77,6 +112,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        mcpServer.stop()
         teardownObserversAndStreams()
         Task {
             try? await ConcordCoreSession.shared.callVoid(method: "tun.stop", timeoutSeconds: 5)
@@ -112,7 +148,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         try await ConcordCoreSession.shared.ensureInitialized(homeURL: homeURL)
 
-        // Ensure CA exists and stays synced with SharedKeychain.
         if let certResp: ConcordMitmCertificateResponse = try? await ConcordCoreSession.shared.call(method: "mitm.certificate") {
             if certResp.certificate == nil {
                 let _: ConcordMitmCertificateResponse? = try? await ConcordCoreSession.shared.call(method: "mitm.generateCertificate")
@@ -137,11 +172,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             mitmCapture: launchConfig.mitmCapture,
             mitmTrustedCaFingerprint: launchConfig.caFingerprint,
             testURL: launchConfig.networkOptions.delayTestURL,
-            delayTestTimeoutMs: launchConfig.networkOptions.delayTestTimeoutMs
+            delayTestTimeoutMs: launchConfig.networkOptions.delayTestTimeoutMs,
+            tailscaleInboundTCPPorts: launchConfig.tailscaleInboundTCPPorts
         )
 
         stateLock.lock()
         latestWarnings = applyResult.warnings
+        isTailscaleConfigured = launchConfig.tailscaleEnabled
         stateLock.unlock()
 
         try await ConcordCoreSession.shared.callVoid(method: "engine.start", paramsObject: [:])
@@ -178,7 +215,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             timeoutSeconds: 15
         )
 
-        await startTelemetryStreams()
+        await startTelemetryStreams(watchTailscale: launchConfig.tailscaleEnabled)
     }
 
     private func dispatchAppRequest(_ request: TunnelIPC.AppRequest) async -> TunnelIPC.AppResponse {
@@ -190,6 +227,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 latestWarnings = warns
                 stateLock.unlock()
             }
+            stateLock.lock()
+            let tsActive = isTailscaleConfigured
+            stateLock.unlock()
+            if tsActive {
+                await refreshTailscaleBriefOnce()
+            }
             let snap = buildRuntimeSnapshot()
             guard let data = try? JSONEncoder().encode(snap) else {
                 return .failure("编码运行快照失败")
@@ -200,6 +243,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             do {
                 let homeURL = homeDirectoryURL
                 _ = SharedKeychain.restoreMitmCAFromKeychain(toHome: homeURL)
+                mcpServer.apply(settings: config.mcpSettings)
+
                 let res = try await ConcordCoreSession.shared.applyWholeProfile(
                     homeURL: homeURL,
                     yamlText: config.composedYAML,
@@ -207,12 +252,26 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     mitmCapture: config.mitmCapture,
                     mitmTrustedCaFingerprint: config.caFingerprint,
                     testURL: config.networkOptions.delayTestURL,
-                    delayTestTimeoutMs: config.networkOptions.delayTestTimeoutMs
+                    delayTestTimeoutMs: config.networkOptions.delayTestTimeoutMs,
+                    tailscaleInboundTCPPorts: config.tailscaleInboundTCPPorts
                 )
                 stateLock.lock()
                 latestWarnings = res.warnings
+                isTailscaleConfigured = config.tailscaleEnabled
+                if !config.tailscaleEnabled {
+                    latestTailscaleBrief = nil
+                }
                 lastRuntimeError = nil
                 stateLock.unlock()
+
+                if config.tailscaleEnabled {
+                    await ensureTailscaleWatchActive()
+                    await refreshTailscaleBriefOnce()
+                } else if let mSub = meshSub {
+                    ConcordCoreSession.shared.unsubscribeStream(mSub)
+                    meshSub = nil
+                }
+
                 let encoded = try? JSONEncoder().encode(res)
                 return .success(encoded)
             } catch {
@@ -256,7 +315,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - Live Telemetry Streams
 
-    private func startTelemetryStreams() async {
+    private func startTelemetryStreams(watchTailscale: Bool) async {
         stopStreamsOnly()
 
         if let tSub = try? await ConcordCoreSession.shared.subscribeStream(
@@ -317,6 +376,54 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }) {
             logSub = lSub
         }
+
+        if watchTailscale {
+            await ensureTailscaleWatchActive()
+        }
+    }
+
+    private func ensureTailscaleWatchActive() async {
+        guard meshSub == nil else { return }
+        if let mSub = try? await ConcordCoreSession.shared.subscribeStream(
+            method: "mesh.watch",
+            paramsObject: ["network": "tailscale", "maxBatchMs": 500]
+        , onBatch: { [weak self] batch in
+            guard let self, let last = batch.last,
+                  let st = try? JSONDecoder().decode(ConcordMeshStatus.self, from: last) else { return }
+            self.updateTailscaleBrief(from: st)
+        }) {
+            if let snap = mSub.snapshotData,
+               let st = try? JSONDecoder().decode(ConcordMeshStatus.self, from: snap) {
+                updateTailscaleBrief(from: st)
+            }
+            meshSub = mSub
+        }
+    }
+
+    private func refreshTailscaleBriefOnce() async {
+        if let st: ConcordMeshStatus = try? await ConcordCoreSession.shared.call(
+            method: "mesh.status",
+            paramsObject: ["network": "tailscale"],
+            timeoutSeconds: 8
+        ) {
+            updateTailscaleBrief(from: st)
+        }
+    }
+
+    private func updateTailscaleBrief(from status: ConcordMeshStatus) {
+        let onlineCount = status.peers.filter(\.online).count
+        let brief = TailscaleRuntimeBrief(
+            state: status.state,
+            tailnetName: status.name,
+            ipv4: status.own?.primaryIPv4,
+            onlinePeers: onlineCount,
+            totalPeers: status.peers.count,
+            loginURL: status.login.url,
+            error: status.error
+        )
+        stateLock.lock()
+        latestTailscaleBrief = brief
+        stateLock.unlock()
     }
 
     private func applyConnectionDelta(_ delta: ConcordConnectionDelta) {
@@ -345,15 +452,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func buildRuntimeSnapshot() -> TunnelIPC.RuntimeSnapshot {
+        let mcpInfo = mcpServer.statusSummary
+
         stateLock.lock()
         let uptime = max(0, Int(Date().timeIntervalSince(startedAt)))
         let traffic = latestTraffic
-        let conns = openConnections.values
-            .sorted { $0.id > $1.id }
+        let conns = openConnections.values.sorted { $0.id > $1.id }
         let totalOpen = conns.count
         let cappedConns = Array(conns.prefix(80))
         let logs = recentLogs
         let warns = latestWarnings
+        let tsBrief = latestTailscaleBrief
         let err = lastRuntimeError
         stateLock.unlock()
 
@@ -367,6 +476,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             activeConnections: cappedConns,
             recentLogs: logs,
             warnings: warns,
+            tailscaleBrief: tsBrief,
+            mcpListeningEndpoint: mcpInfo.endpoint,
+            mcpCallCount: mcpInfo.callCount,
             lastError: err
         )
     }
@@ -412,8 +524,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return nil
     }
 
-    /// Locates the `utun` socket file descriptor owned by `NEPacketTunnelProvider` using both KVC and
-    /// `concord_find_utun_fd()` (`com.apple.net.utun_control` kernel control socket inspection in C).
     private func locateUtunFileDescriptor() -> Int32? {
         if let kvcFd = packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, kvcFd >= 0 {
             return kvcFd
@@ -476,6 +586,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             ConcordCoreSession.shared.unsubscribeStream(l)
             logSub = nil
         }
+        if let m = meshSub {
+            ConcordCoreSession.shared.unsubscribeStream(m)
+            meshSub = nil
+        }
     }
 
     private func teardownObserversAndStreams() {
@@ -505,8 +619,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private static func readSystemDNSResolvers() -> [String] {
-        // Fallback well-known public UDP DNS resolvers in `ip:port` format so Concord's `system` resolver
-        // never loops back into the tunnel's hijacked 198.18.0.2 address.
         return ["223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53"]
     }
 }

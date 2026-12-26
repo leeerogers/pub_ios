@@ -1,171 +1,101 @@
 import SwiftUI
 
-struct MitmModulesView: View {
+// MARK: - Surge / Loon / QX / Stash Modules Sub-View (pushed inside MoreToolboxView)
+
+struct ModulesManagerView: View {
     @EnvironmentObject private var store: ConcordStore
-
-    enum SubSection: String, CaseIterable {
-        case modules = "Surge 模块"
-        case mitm = "MITM 与证书"
-        case capture = "抓包检查"
-    }
-
-    @State private var currentSection: SubSection = .modules
     @State private var showImportURLSheet = false
     @State private var showManualModuleSheet = false
     @State private var importURLString = ""
     @State private var isImporting = false
-    @State private var newHostname = ""
-    @State private var captureFilterText = ""
-    @State private var selectedExchange: ConcordMitmExchangeSummary?
-    @State private var showRotateCAConfirm = false
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                Picker("功能分区", selection: $currentSection) {
-                    ForEach(SubSection.allCases, id: \.self) { sec in
-                        Text(sec.rawValue).tag(sec)
+        Group {
+            if store.modules.isEmpty {
+                ContentUnavailableView {
+                    Label("尚未安装模块", systemImage: "puzzlepiece.extension")
+                } description: {
+                    Text("Concord 原生支持 Surge .sgmodule、Loon .plugin、Quantumult X 片段与 Stash .stoverride（含 QuickJS 脚本、Header/Body/jq 重写与 #!arguments 参数）。")
+                } actions: {
+                    HStack(spacing: 12) {
+                        Button("从 URL 导入") {
+                            importURLString = ""
+                            showImportURLSheet = true
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button("粘贴模块") {
+                            showManualModuleSheet = true
+                        }
+                        .buttonStyle(.bordered)
                     }
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-
-                switch currentSection {
-                case .modules:
-                    modulesListContent
-                case .mitm:
-                    mitmSettingsContent
-                case .capture:
-                    captureInspectorContent
-                }
-            }
-            .navigationTitle("模块与 MITM")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    switch currentSection {
-                    case .modules:
-                        Menu {
-                            Button {
-                                importURLString = ""
-                                showImportURLSheet = true
+            } else {
+                List {
+                    Section {
+                        ForEach(store.modules) { mod in
+                            NavigationLink {
+                                ModuleDetailView(moduleId: mod.id)
                             } label: {
-                                Label("从 URL 导入模块 (.sgmodule)", systemImage: "link.badge.plus")
+                                moduleRow(mod)
                             }
-
-                            Button {
-                                showManualModuleSheet = true
-                            } label: {
-                                Label("新建 / 粘贴模块内容", systemImage: "doc.badge.plus")
-                            }
-
-                            if store.modules.contains(where: { $0.sourceURL?.isEmpty == false }) {
-                                Divider()
-                                Button {
-                                    Task { await store.updateAllRemoteModules() }
-                                } label: {
-                                    Label("更新全部远程模块", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .onDelete { offsets in
+                            Task { await store.deleteModules(at: offsets) }
+                        }
+                    } header: {
+                        HStack {
+                            Text("已安装模块 (\(store.modules.count))")
+                            Spacer()
+                            if store.isConnected {
+                                Button("刷新状态") {
+                                    Task { await store.refreshModuleStatuses() }
                                 }
-                            }
-                        } label: {
-                            Label("添加模块", systemImage: "plus.circle.fill")
-                        }
-
-                    case .mitm:
-                        if store.isConnected {
-                            Button("应用") {
-                                Task {
-                                    await store.hotReloadTunnelIfConnected()
-                                    store.showBanner("MITM 设置已同步到隧道")
-                                }
+                                .font(.caption)
                             }
                         }
-
-                    case .capture:
-                        Button {
-                            Task { await store.refreshMitmCaptures(searchText: captureFilterText) }
-                        } label: {
-                            Label("刷新抓包", systemImage: "arrow.clockwise")
-                        }
-                        .disabled(!store.isConnected)
+                    } footer: {
+                        Text("启用含 [MITM] hostname 的模块后，请确保已在「MitM 解密与 CA 根证书」中安装并完全信任 Concord 根证书。")
                     }
                 }
-            }
-            .sheet(isPresented: $showImportURLSheet) {
-                importModuleURLSheet
-            }
-            .sheet(isPresented: $showManualModuleSheet) {
-                ModuleEditorSheet(existingModule: nil)
-            }
-            .sheet(item: $selectedExchange) { item in
-                MitmExchangeDetailSheet(summary: item)
-            }
-            .confirmationDialog(
-                "重新生成 MITM CA 根证书？",
-                isPresented: $showRotateCAConfirm,
-                titleVisibility: .visible
-            ) {
-                Button("重新生成（旧证书将失效）", role: .destructive) {
-                    Task { await store.generateOrRotateMitmCA() }
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("生成新根证书后，必须重新在 iOS 系统安装描述文件并开启完全信任，否则 HTTPS 解密连接会提示证书不受信任。")
             }
         }
-    }
-
-    // MARK: - 1. Surge Modules Management
-
-    @ViewBuilder
-    private var modulesListContent: some View {
-        if store.modules.isEmpty {
-            ContentUnavailableView {
-                Label("尚未安装模块", systemImage: "puzzlepiece.extension")
-            } description: {
-                Text("Concord 原生支持 Surge .sgmodule、Loon .plugin、Quantumult X 片段与 Stash .stoverride（含 QuickJS 脚本、Header/Body/jq 重写与 #!arguments 参数）。")
-            } actions: {
-                HStack(spacing: 12) {
-                    Button("从 URL 导入") {
+        .navigationTitle("模块覆写")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button {
                         importURLString = ""
                         showImportURLSheet = true
+                    } label: {
+                        Label("从 URL 导入模块 (.sgmodule)", systemImage: "link.badge.plus")
                     }
-                    .buttonStyle(.borderedProminent)
 
-                    Button("粘贴模块") {
+                    Button {
                         showManualModuleSheet = true
+                    } label: {
+                        Label("新建 / 粘贴模块源码", systemImage: "doc.badge.plus")
                     }
-                    .buttonStyle(.bordered)
-                }
-            }
-        } else {
-            List {
-                Section {
-                    ForEach(store.modules) { mod in
-                        NavigationLink {
-                            ModuleDetailView(moduleId: mod.id)
+
+                    if store.modules.contains(where: { $0.sourceURL?.isEmpty == false }) {
+                        Divider()
+                        Button {
+                            Task { await store.updateAllRemoteModules() }
                         } label: {
-                            moduleRow(mod)
+                            Label("更新全部远程模块", systemImage: "arrow.triangle.2.circlepath")
                         }
                     }
-                    .onDelete { offsets in
-                        Task { await store.deleteModules(at: offsets) }
-                    }
-                } header: {
-                    HStack {
-                        Text("已安装模块 (\(store.modules.count))")
-                        Spacer()
-                        if store.isConnected {
-                            Button("刷新生效状态") {
-                                Task { await store.refreshModuleStatuses() }
-                            }
-                            .font(.caption)
-                        }
-                    }
-                } footer: {
-                    Text("启用含 [MITM] hostname 的模块后，建议在「MITM 与证书」页安装并信任 Concord 根证书并开启 HTTPS TLS 解密。")
+                } label: {
+                    Image(systemName: "plus.circle.fill")
                 }
             }
+        }
+        .sheet(isPresented: $showImportURLSheet) {
+            importModuleURLSheet
+        }
+        .sheet(isPresented: $showManualModuleSheet) {
+            ModuleEditorSheet(existingModule: nil)
         }
     }
 
@@ -239,24 +169,77 @@ struct MitmModulesView: View {
         .padding(.vertical, 3)
     }
 
-    // MARK: - 2. MITM Engine & Root CA Settings
+    private var importModuleURLSheet: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("https://example.com/module.sgmodule", text: $importURLString)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } header: {
+                    Text("远程模块链接")
+                } footer: {
+                    Text("支持 Surge (.sgmodule)、Loon (.plugin)、Quantumult X 片段及 Stash (.stoverride) 链接。")
+                }
+            }
+            .navigationTitle("从 URL 导入模块")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showImportURLSheet = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        Task {
+                            isImporting = true
+                            defer { isImporting = false }
+                            do {
+                                try await store.importModuleFromURL(importURLString)
+                                showImportURLSheet = false
+                                store.showBanner("模块已导入")
+                            } catch {
+                                store.errorMessage = error.localizedDescription
+                            }
+                        }
+                    } label: {
+                        if isImporting {
+                            ProgressView()
+                        } else {
+                            Text("导入")
+                        }
+                    }
+                    .disabled(isImporting || importURLString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+}
 
-    private var mitmSettingsContent: some View {
+// MARK: - MitM & Root CA Sub-View (pushed inside MoreToolboxView)
+
+struct MitmConfigView: View {
+    @EnvironmentObject private var store: ConcordStore
+    @State private var newHostname = ""
+    @State private var showRotateCAConfirm = false
+
+    var body: some View {
         List {
             Section {
-                Toggle("由客户端接管 MITM 与模块合成", isOn: bindingAndReload(\.overrideProfileMitm))
+                Toggle("由客户端接管 MitM 与模块合成", isOn: bindingAndReload(\.overrideProfileMitm))
                 if store.mitmSettings.overrideProfileMitm {
-                    Toggle("启用 MITM 引擎", isOn: bindingAndReload(\.enableMitm))
+                    Toggle("启用 MitM 引擎", isOn: bindingAndReload(\.enableMitm))
                     Toggle("解密 HTTPS (TLS)", isOn: bindingAndReload(\.decryptTLS))
                         .disabled(!store.mitmSettings.enableMitm)
                     Toggle("支持客户端 HTTP/2 (h2)", isOn: bindingAndReload(\.enableH2))
                     Toggle("跳过上游证书校验", isOn: bindingAndReload(\.skipServerCertVerify))
-                    Toggle("记录 MITM HTTP 抓包明细", isOn: bindingAndReload(\.enableCapture))
+                    Toggle("记录 HTTP 抓包明细", isOn: bindingAndReload(\.enableCapture))
                 }
             } header: {
-                Text("MITM 解密总控")
+                Text("MitM 解密引擎")
             } footer: {
-                Text("iOS PacketTunnel 限制在 50 MB 内存内，Concord 会自动将单条 Body 限制为 1 MiB、抓包缓存上限控制在 500 条 / 2 MiB，超过水位时自动无损直通。")
+                Text("开启「记录 HTTP 抓包明细」后，可直接前往底部「请求 → HTTP 抓包」查看解密后的报文 Header、Body 与重写动作。")
             }
 
             Section {
@@ -301,13 +284,13 @@ struct MitmModulesView: View {
                     Button {
                         Task { await store.generateOrRotateMitmCA() }
                     } label: {
-                        Label("立即生成 MITM CA 根证书", systemImage: "plus.seal.fill")
+                        Label("立即生成 MitM CA 根证书", systemImage: "plus.seal.fill")
                     }
                 }
             } header: {
-                Text("MITM 根证书 (Root CA)")
+                Text("MitM 根证书 (Root CA)")
             } footer: {
-                Text("iOS 信任根证书两步操作：① 点击上方按钮在 Safari 允许下载后，前往「设置 → 已下载描述文件」完成安装；② 前往「设置 → 通用 → 关于本机 → 证书信任设置」，打开对应 Concord CA 的完全信任开关。")
+                Text("安装信任两步：① 点击上方按钮在 Safari 允许下载后，去「设置 → 已下载描述文件」完成安装；② 去「设置 → 通用 → 关于本机 → 证书信任设置」开启对应 Concord CA 的完全信任。")
             }
 
             if store.mitmSettings.overrideProfileMitm {
@@ -331,7 +314,7 @@ struct MitmModulesView: View {
                     }
 
                     if store.mitmSettings.hostnames.isEmpty {
-                        Text("暂无额外自定义域名（已启用 Surge 模块中的 [MITM] hostname 会自动合并生效）")
+                        Text("暂无额外自定义域名（已启用 Surge 模块内的 [MITM] hostname 会自动合并生效）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
@@ -345,173 +328,24 @@ struct MitmModulesView: View {
                         }
                     }
                 } header: {
-                    Text("自定义 MITM 主机名 (\(store.mitmSettings.hostnames.count))")
+                    Text("自定义 MitM 主机名 (\(store.mitmSettings.hostnames.count))")
                 }
             }
         }
-    }
-
-    // MARK: - 3. Live MITM HTTP Capture Inspector
-
-    @ViewBuilder
-    private var captureInspectorContent: some View {
-        if !store.isConnected {
-            ContentUnavailableView(
-                "隧道未运行",
-                systemImage: "waveform.badge.magnifyingglass",
-                description: Text("开启「记录 MITM HTTP 抓包明细」并连接隧道后，可在此实时查看 HTTPS 解密请求、重写命中动作与请求/响应 Body。")
-            )
-        } else if !store.mitmSettings.enableCapture {
-            ContentUnavailableView {
-                Label("抓包记录未开启", systemImage: "pause.circle")
-            } description: {
-                Text("为节省扩展内存，抓包默认关闭。需要调试重写或脚本时可随时一键热开启。")
-            } actions: {
-                Button("开启实时抓包") {
-                    store.mitmSettings.enableCapture = true
-                    store.mitmSettings.enableMitm = true
-                    Task {
-                        await store.hotReloadTunnelIfConnected()
-                        await store.refreshMitmCaptures()
-                    }
-                }
-                .buttonStyle(.borderedProminent)
+        .navigationTitle("MitM 与根证书")
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(
+            "重新生成 MitM CA 根证书？",
+            isPresented: $showRotateCAConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("重新生成（旧证书将失效）", role: .destructive) {
+                Task { await store.generateOrRotateMitmCA() }
             }
-        } else {
-            List {
-                Section {
-                    HStack {
-                        TextField("按 URL / 域名 / 方法筛选", text: $captureFilterText)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .onSubmit {
-                                Task { await store.refreshMitmCaptures(searchText: captureFilterText) }
-                            }
-                        Button("查询") {
-                            Task { await store.refreshMitmCaptures(searchText: captureFilterText) }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-
-                if let answer = store.mitmCaptureAnswer, !answer.exchanges.isEmpty {
-                    Section("已捕获请求 (匹配 \(answer.matched) / 缓存 \(answer.held))") {
-                        ForEach(answer.exchanges) { ex in
-                            Button {
-                                selectedExchange = ex
-                            } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
-                                        Text(ex.method)
-                                            .font(.caption.monospaced().weight(.bold))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.blue.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
-                                            .foregroundStyle(.blue)
-
-                                        statusBadge(ex.status)
-
-                                        if ex.rewritten == true {
-                                            Text("已改写")
-                                                .font(.system(size: 10, weight: .semibold))
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(Color.purple.opacity(0.15), in: Capsule())
-                                                .foregroundStyle(.purple)
-                                        }
-
-                                        Spacer()
-
-                                        Text("\(ex.duration) ms")
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-
-                                    Text(ex.host)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-
-                                    Text(ex.path)
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
-                                }
-                                .padding(.vertical, 2)
-                            }
-                        }
-                    }
-                } else {
-                    Section {
-                        Text("暂未捕获到匹配的 HTTP/HTTPS 请求，访问目标域名后下拉或点右上角刷新。")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 8)
-                    }
-                }
-            }
-            .refreshable {
-                await store.refreshMitmCaptures(searchText: captureFilterText)
-            }
-            .task {
-                await store.refreshMitmCaptures(searchText: captureFilterText)
-            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("生成新根证书后，必须重新在 iOS 系统安装描述文件并开启完全信任。")
         }
-    }
-
-    private func statusBadge(_ code: Int) -> some View {
-        let tint: Color = (200..<300).contains(code) ? .green : ((300..<400).contains(code) ? .orange : (code == 0 ? .secondary : .red))
-        return Text(code == 0 ? "进行中" : "\(code)")
-            .font(.caption.monospacedDigit().weight(.semibold))
-            .foregroundStyle(tint)
-    }
-
-    private var importModuleURLSheet: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("https://example.com/module.sgmodule", text: $importURLString)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                } header: {
-                    Text("远程模块链接")
-                } footer: {
-                    Text("支持 Surge (.sgmodule)、Loon (.plugin)、Quantumult X 重写片段及 Stash (.stoverride) 链接。导入时会自动由 Concord 内核做静态校验与 #!arguments 提取。")
-                }
-            }
-            .navigationTitle("从 URL 导入模块")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { showImportURLSheet = false }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        Task {
-                            isImporting = true
-                            defer { isImporting = false }
-                            do {
-                                try await store.importModuleFromURL(importURLString)
-                                showImportURLSheet = false
-                                store.showBanner("模块已成功导入")
-                            } catch {
-                                store.errorMessage = error.localizedDescription
-                            }
-                        }
-                    } label: {
-                        if isImporting {
-                            ProgressView()
-                        } else {
-                            Text("导入")
-                        }
-                    }
-                    .disabled(isImporting || importURLString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-        }
-        .presentationDetents([.medium])
     }
 
     private func bindingAndReload(_ keyPath: WritableKeyPath<ManagedMitmSettings, Bool>) -> Binding<Bool> {
@@ -525,7 +359,7 @@ struct MitmModulesView: View {
     }
 }
 
-// MARK: - Module Detail & `#!arguments` Configurator
+// MARK: - Module Detail, Source Editor & Exchange Detail Sheets
 
 struct ModuleDetailView: View {
     @EnvironmentObject private var store: ConcordStore

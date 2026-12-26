@@ -1,5 +1,6 @@
 import SwiftUI
 
+/// Profiles & Subscriptions manager pushed inside `MoreToolboxView`'s `NavigationStack`.
 struct ProfilesView: View {
     @EnvironmentObject private var store: ConcordStore
 
@@ -12,161 +13,104 @@ struct ProfilesView: View {
     @State private var isImporting = false
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section("配置文件与订阅 (\(store.profiles.count))") {
-                    ForEach(store.profiles) { profile in
-                        let isActive = (store.activeProfile.id == profile.id)
-                        HStack(spacing: 12) {
-                            Button {
-                                Task { await store.setActiveProfile(profile.id) }
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(isActive ? Color.accentColor : Color.secondary.opacity(0.4))
-                                        .font(.title3)
+        List {
+            Section("配置文件与订阅 (\(store.profiles.count))") {
+                ForEach(store.profiles) { profile in
+                    let isActive = (store.activeProfile.id == profile.id)
+                    HStack(spacing: 12) {
+                        Button {
+                            Task { await store.setActiveProfile(profile.id) }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(isActive ? Color.accentColor : Color.secondary.opacity(0.4))
+                                    .font(.title3)
 
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(profile.name)
-                                            .font(.subheadline.weight(isActive ? .semibold : .regular))
-                                            .foregroundStyle(.primary)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(profile.name)
+                                        .font(.subheadline.weight(isActive ? .semibold : .regular))
+                                        .foregroundStyle(.primary)
 
-                                        HStack(spacing: 8) {
-                                            Text(profile.subscriptionURL != nil ? "远程订阅" : "本地 YAML")
-                                                .font(.caption2)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1)
-                                                .background(Color(.tertiarySystemFill), in: Capsule())
+                                    HStack(spacing: 8) {
+                                        Text(profile.subscriptionURL != nil ? "远程订阅" : "本地 YAML")
+                                            .font(.caption2)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(Color(.tertiarySystemFill), in: Capsule())
 
-                                            Text(profile.updatedAt.formatted(date: .abbreviated, time: .shortened))
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
+                                        Text(profile.updatedAt.formatted(date: .abbreviated, time: .shortened))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
 
-                                        if let quota = profile.quota {
-                                            Text("已用 \(ByteFormatter.formatBytes(quota.usedBytes)) / \(ByteFormatter.formatBytes(quota.totalBytes))")
-                                                .font(.caption2.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                        }
+                                    if let quota = profile.quota {
+                                        Text("已用 \(ByteFormatter.formatBytes(quota.usedBytes)) / \(ByteFormatter.formatBytes(quota.totalBytes))")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
                                     }
                                 }
                             }
-                            .buttonStyle(.plain)
+                        }
+                        .buttonStyle(.plain)
 
-                            Spacer()
+                        Spacer()
 
-                            if profile.subscriptionURL != nil {
-                                Button {
-                                    Task { await store.updateSubscriptionProfile(profile.id) }
-                                } label: {
-                                    Image(systemName: "arrow.triangle.2.circlepath")
-                                }
-                                .buttonStyle(.borderless)
-                                .accessibilityLabel("更新订阅 \(profile.name)")
-                            }
-
+                        if profile.subscriptionURL != nil {
                             Button {
-                                editingProfile = profile
+                                Task { await store.updateSubscriptionProfile(profile.id) }
                             } label: {
-                                Image(systemName: "slider.horizontal.3")
+                                Image(systemName: "arrow.triangle.2.circlepath")
                             }
                             .buttonStyle(.borderless)
-                            .accessibilityLabel("编辑配置 \(profile.name)")
+                            .accessibilityLabel("更新订阅 \(profile.name)")
                         }
-                        .padding(.vertical, 2)
+
+                        Button {
+                            editingProfile = profile
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("编辑配置 \(profile.name)")
                     }
-                    .onDelete { offsets in
-                        Task { await store.deleteProfiles(at: offsets) }
-                    }
+                    .padding(.vertical, 2)
                 }
-
-                Section {
-                    Picker("TCP 拥塞控制", selection: Binding(
-                        get: { store.networkOptions.congestionController },
-                        set: { val in
-                            store.networkOptions.congestionController = val
-                            store.saveState()
-                        }
-                    )) {
-                        Text("BBR").tag("bbr")
-                        Text("CUBIC").tag("cubic")
-                        Text("Reno").tag("reno")
-                    }
-
-                    Picker("虚拟网卡 MTU", selection: Binding(
-                        get: { store.networkOptions.mtu },
-                        set: { val in
-                            store.networkOptions.mtu = val
-                            store.saveState()
-                        }
-                    )) {
-                        Text("1360 (兼容嵌套隧道)").tag(1360)
-                        Text("1400 (推荐默认)").tag(1400)
-                        Text("1500 (标准以太网)").tag(1500)
-                        Text("4064 (高吞吐)").tag(4064)
-                    }
-
-                    Toggle("启用隧道 IPv6 栈", isOn: Binding(
-                        get: { store.networkOptions.enableIPv6 },
-                        set: { val in
-                            store.networkOptions.enableIPv6 = val
-                            Task { await store.hotReloadTunnelIfConnected() }
-                        }
-                    ))
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("延迟测速 URL")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        TextField("https://www.gstatic.com/generate_204", text: Binding(
-                            get: { store.networkOptions.delayTestURL },
-                            set: { val in
-                                store.networkOptions.delayTestURL = val
-                                store.saveState()
-                            }
-                        ))
-                        .font(.footnote.monospaced())
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    }
-                } header: {
-                    Text("用户态 TUN 协议栈参数")
-                } footer: {
-                    Text("拥塞控制与 MTU 的变更将在下次重新连接隧道时生效；配置与订阅切换支持在线无损热重载。")
+                .onDelete { offsets in
+                    Task { await store.deleteProfiles(at: offsets) }
                 }
             }
-            .navigationTitle("配置与订阅")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            subName = ""
-                            subURL = ""
-                            showImportSubSheet = true
-                        } label: {
-                            Label("从订阅 URL 导入", systemImage: "cloud.fill")
-                        }
-
-                        Button {
-                            showNewProfileSheet = true
-                        } label: {
-                            Label("新建 / 粘贴 Clash YAML", systemImage: "doc.badge.plus")
-                        }
+        }
+        .navigationTitle("配置与订阅")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button {
+                        subName = ""
+                        subURL = ""
+                        showImportSubSheet = true
                     } label: {
-                        Label("新增配置", systemImage: "plus.circle.fill")
+                        Label("从订阅 URL 导入", systemImage: "cloud.fill")
                     }
+
+                    Button {
+                        showNewProfileSheet = true
+                    } label: {
+                        Label("新建 / 粘贴 Clash YAML", systemImage: "doc.badge.plus")
+                    }
+                } label: {
+                    Image(systemName: "plus.circle.fill")
                 }
             }
-            .sheet(isPresented: $showImportSubSheet) {
-                importSubscriptionSheet
-            }
-            .sheet(item: $editingProfile) { prof in
-                ProfileYAMLEditorSheet(existing: prof)
-            }
-            .sheet(isPresented: $showNewProfileSheet) {
-                ProfileYAMLEditorSheet(existing: nil)
-            }
+        }
+        .sheet(isPresented: $showImportSubSheet) {
+            importSubscriptionSheet
+        }
+        .sheet(item: $editingProfile) { prof in
+            ProfileYAMLEditorSheet(existing: prof)
+        }
+        .sheet(isPresented: $showNewProfileSheet) {
+            ProfileYAMLEditorSheet(existing: nil)
         }
     }
 
@@ -182,7 +126,7 @@ struct ProfilesView: View {
                 } header: {
                     Text("Mihomo / Clash / Sub-Store 订阅")
                 } footer: {
-                    Text("支持完整 Clash/Mihomo YAML 配置及 Base64 节点订阅链接（自动通过 Concord 内核转换并校验语法）。")
+                    Text("支持完整 Clash/Mihomo YAML 配置及 Base64 节点订阅链接（自动转换并校验语法）。")
                 }
             }
             .navigationTitle("导入订阅")

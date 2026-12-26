@@ -29,6 +29,10 @@ targets:
       - target: PacketTunnel
       - framework: Frameworks/ConcordCore.xcframework
         embed: false
+      - framework: Frameworks/ConcordTsnet.xcframework
+        embed: true
+        codeSign: true
+        link: false
     entitlements:
       path: Concord.entitlements
       properties:
@@ -41,7 +45,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID)
         PRODUCT_NAME: Concord
-        MARKETING_VERSION: "1.0.0"
+        MARKETING_VERSION: "1.1.0"
         CURRENT_PROJECT_VERSION: "1"
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "Apple Distribution"
@@ -87,7 +91,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).tunnel
         PRODUCT_NAME: PacketTunnel
-        MARKETING_VERSION: "1.0.0"
+        MARKETING_VERSION: "1.1.0"
         CURRENT_PROJECT_VERSION: "1"
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "Apple Distribution"

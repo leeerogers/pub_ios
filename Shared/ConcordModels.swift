@@ -42,7 +42,7 @@ struct ConcordProfileItem: Identifiable, Codable, Equatable {
     var quota: SubscriptionQuota?
 
     static let builtInDefault = ConcordProfileItem(
-        name: "默认直连模板 (Direct)",
+        name: "默认直连配置",
         subscriptionURL: nil,
         yamlText: """
         mode: rule
@@ -102,7 +102,6 @@ struct InstalledSurgeModule: Identifiable, Codable, Equatable {
 }
 
 struct ManagedMitmSettings: Codable, Equatable {
-    /// When enabled, UI settings & installed Surge modules are merged into the active YAML profile's `mitm:` section.
     var overrideProfileMitm: Bool = true
     var enableMitm: Bool = false
     var decryptTLS: Bool = true
@@ -111,6 +110,31 @@ struct ManagedMitmSettings: Codable, Equatable {
     var enableCapture: Bool = false
     var hostnames: [String] = []
     var caFingerprint: String = ""
+}
+
+struct ManagedTailscaleSettings: Codable, Equatable {
+    var overrideProfileMesh: Bool = true
+    var enabled: Bool = false
+    var hostname: String = "concord-iphone"
+    var authKey: String = ""
+    var controlURL: String = ""
+    var acceptRoutes: Bool = true
+    var ephemeral: Bool = false
+    var exitNode: String = ""
+    var exitNodeAllowLANAccess: Bool = true
+    var dialerProxy: String = ""
+    var extraInboundTCPPorts: [Int] = []
+}
+
+struct ManagedMcpSettings: Codable, Equatable {
+    var enabled: Bool = true
+    var port: UInt16 = 6171
+    /// Mirrors Surge's `allow-peer-access`: exposes `/v1/mcp` beyond loopback (LAN & Tailscale `tailscaleInbound`).
+    var allowPeerAccess: Bool = false
+    /// Automatically forwards `port` over Concord's `tailscaleInbound.tcp` when both Tailscale and `allowPeerAccess` are active.
+    var exposeToTailnet: Bool = true
+    /// Optional Bearer / `X-Key` secret required by `/v1/mcp`.
+    var apiKey: String = ""
 }
 
 struct TunnelNetworkOptions: Codable, Equatable {
@@ -274,6 +298,64 @@ struct ConcordLogEntry: Codable, Identifiable, Equatable {
     let level: String
     let time: Int64
     let text: String
+}
+
+// MARK: - Tailscale / Mesh DTOs (matching schema/api.json)
+
+struct ConcordMeshLogin: Codable, Equatable {
+    let state: String // idle, fetching, ready, failed
+    let url: String?
+    let error: String?
+}
+
+struct ConcordMeshPeer: Codable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let dnsName: String
+    let addrs: [String]
+    let os: String
+    let online: Bool
+    let exitOption: Bool
+    let lastSeen: Int64
+    let keyExpiry: Int64
+    let routes: [String]
+    let rx: UInt64
+    let tx: UInt64
+
+    var primaryIPv4: String? {
+        addrs.first { !$0.contains(":") } ?? addrs.first
+    }
+}
+
+struct ConcordMeshStatus: Codable, Equatable {
+    let network: String
+    let state: String // running, stopped, starting, needsLogin, needsApproval, failed
+    let login: ConcordMeshLogin
+    let error: String?
+    let name: String
+    let own: ConcordMeshPeer?
+    let exitNode: String
+    let peers: [ConcordMeshPeer]
+}
+
+struct ConcordMeshPingResult: Codable, Equatable {
+    let latencyUs: UInt64
+    let path: String // direct, relay, peer
+    let via: String
+
+    var latencyMsString: String {
+        String(format: "%.1f ms", Double(latencyUs) / 1000.0)
+    }
+}
+
+struct TailscaleRuntimeBrief: Codable, Equatable {
+    var state: String
+    var tailnetName: String
+    var ipv4: String?
+    var onlinePeers: Int
+    var totalPeers: Int
+    var loginURL: String?
+    var error: String?
 }
 
 // MARK: - MITM & Surge Module DTOs
@@ -462,7 +544,14 @@ struct ConcordMitmBodyResult: Codable {
     let result: ConcordMitmBody?
 }
 
-/// Lightweight untyped JSON wrapper for flexible nested fields.
+struct ConcordOutboundIpResult: Codable, Equatable {
+    let ipv4: String?
+    let ipv6: String?
+    let country: String?
+    let asn: String?
+    let org: String?
+}
+
 struct AnyCodableValue: Codable, Equatable {
     init() {}
     init(from decoder: Decoder) throws {
