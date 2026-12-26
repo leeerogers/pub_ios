@@ -1,0 +1,544 @@
+name: Build Concord iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      distribution_mode:
+        description: "构建模式: unsigned (免密钥未签名IPA) | adhoc (加密签名IPA) | testflight (直传TestFlight不留公开产物)"
+        required: true
+        type: choice
+        options:
+          - unsigned
+          - adhoc
+          - testflight
+        default: unsigned
+      concord_ref:
+        description: "concord-net/concord Git commit / tag / branch"
+        required: false
+        type: string
+        default: "7305c410cbba7d09e75aef7f9e74c8cf85f375c3"
+      marketing_version:
+        description: "Marketing Version (CFBundleShortVersionString)"
+        required: false
+        type: string
+        default: "1.0.0"
+
+concurrency:
+  group: build-concord-ios-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    name: Build Concord iOS (${{ inputs.distribution_mode || 'unsigned' }})
+    runs-on: macos-15
+    timeout-minutes: 75
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode 16
+        run: |
+          set -euo pipefail
+          XCODE="$(python3 - <<'PY'
+          import glob, re
+          best = None
+          for path in glob.glob("/Applications/Xcode_16*.app"):
+              m = re.match(r".*/Xcode_(\d+(?:\.\d+)*)\.app$", path)
+              if not m:
+                  continue
+              version = tuple(int(x) for x in m.group(1).split("."))
+              if best is None or version > best[0]:
+                  best = (version, path)
+          print(best[1] if best else "")
+          PY
+          )"
+          if [ -n "$XCODE" ]; then
+            sudo xcode-select -s "$XCODE/Contents/Developer"
+          fi
+          sw_vers
+          xcodebuild -version
+          echo "iphoneos SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+
+      - name: Resolve Concord upstream commit & header digest
+        id: concord-meta
+        env:
+          CONCORD_REF: ${{ inputs.concord_ref || '7305c410cbba7d09e75aef7f9e74c8cf85f375c3' }}
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/concord-src"
+          rm -rf "$SRC"
+          git init -q "$SRC"
+          git -C "$SRC" remote add origin https://github.com/concord-net/concord.git
+          git -C "$SRC" fetch --depth 1 origin "$CONCORD_REF"
+          git -C "$SRC" checkout -q FETCH_HEAD
+          RESOLVED_SHA="$(git -C "$SRC" rev-parse HEAD)"
+          TOOLCHAIN_CH="$(python3 -c '
+          import re, pathlib
+          txt = pathlib.Path("'"$SRC"'/rust-toolchain.toml").read_text()
+          m = re.search(r"channel\s*=\s*\"([^\"]+)\"", txt)
+          print(m.group(1) if m else "stable")
+          ')"
+          HEADER_SHA="$(shasum -a 256 Include/concord_ios.h Include/module.modulemap | shasum -a 256 | awk '{print $1}')"
+          echo "Resolved Concord SHA: $RESOLVED_SHA (Rust toolchain: $TOOLCHAIN_CH)"
+          echo "CONCORD_SRC=$SRC" >> "$GITHUB_ENV"
+          echo "CONCORD_TOOLCHAIN=$TOOLCHAIN_CH" >> "$GITHUB_ENV"
+          echo "cache_key=concord-ios-xcfw-v1-${RESOLVED_SHA}-${HEADER_SHA:0:16}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached ConcordCore.xcframework
+        id: xcfw-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/concord-xcfw
+          key: ${{ steps.concord-meta.outputs.cache_key }}
+
+      - name: Build libconcord_ios.a (aarch64-apple-ios)
+        if: steps.xcfw-cache.outputs.cache-hit != 'true'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+        run: |
+          set -euo pipefail
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install "$CONCORD_TOOLCHAIN" --profile minimal --target aarch64-apple-ios
+          rustc +"$CONCORD_TOOLCHAIN" --version
+          cargo +"$CONCORD_TOOLCHAIN" --version
+
+          export IPHONEOS_DEPLOYMENT_TARGET=17.0
+          export AWS_LC_SYS_NO_JITTER_ENTROPY=1
+          export CFLAGS_aarch64_apple_ios="-DNDEBUG"
+          export CXXFLAGS_aarch64_apple_ios="-DNDEBUG"
+
+          cd "$CONCORD_SRC"
+          cargo +"$CONCORD_TOOLCHAIN" build --release --locked --target aarch64-apple-ios -p concord-ios
+
+          LIB_PATH="$CONCORD_SRC/target/aarch64-apple-ios/release/libconcord_ios.a"
+          ls -lh "$LIB_PATH"
+
+          OUT="$RUNNER_TEMP/concord-xcfw"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          xcodebuild -create-xcframework \
+            -library "$LIB_PATH" \
+            -headers "$GITHUB_WORKSPACE/Include" \
+            -output "$OUT/ConcordCore.xcframework"
+          rm -rf "$CONCORD_SRC/target"
+
+      - name: Save ConcordCore.xcframework cache
+        if: steps.xcfw-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/concord-xcfw
+          key: ${{ steps.concord-meta.outputs.cache_key }}
+
+      - name: Stage ConcordCore.xcframework & Generate Xcode Project
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p Frameworks
+          rm -rf Frameworks/ConcordCore.xcframework
+          cp -R "$RUNNER_TEMP/concord-xcfw/ConcordCore.xcframework" Frameworks/
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          xcodegen generate
+
+      # ------------------------------------------------------------------------
+      # Path A: Unsigned Build (Zero Secrets required, 100% public-repo safe)
+      # ------------------------------------------------------------------------
+      - name: Build Unsigned IPA
+        if: (inputs.distribution_mode || 'unsigned') == 'unsigned'
+        run: |
+          set -euo pipefail
+          BUILD_NUM="${{ github.run_number }}"
+          VERSION="${{ inputs.marketing_version || '1.0.0' }}"
+
+          xcodebuild archive \
+            -project Concord.xcodeproj \
+            -scheme Concord \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/Concord.xcarchive" \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+          STAGE="$RUNNER_TEMP/unsigned_stage"
+          EXPORT_DIR="$RUNNER_TEMP/export"
+          rm -rf "$STAGE" "$EXPORT_DIR"
+          mkdir -p "$STAGE/Payload" "$EXPORT_DIR"
+          cp -R "$RUNNER_TEMP/Concord.xcarchive/Products/Applications/Concord.app" "$STAGE/Payload/"
+          (cd "$STAGE" && ditto -c -k --sequesterRsrc --keepParent Payload "$EXPORT_DIR/Concord-unsigned.ipa")
+          ls -lh "$EXPORT_DIR/Concord-unsigned.ipa"
+
+      - name: Upload Unsigned IPA Artifact
+        if: (inputs.distribution_mode || 'unsigned') == 'unsigned'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Concord-unsigned-build-${{ github.run_number }}
+          path: ${{ runner.temp }}/export/Concord-unsigned.ipa
+          retention-days: 14
+
+      # ------------------------------------------------------------------------
+      # Path B: Signed Build (Ad-Hoc Encrypted Artifact OR Direct TestFlight)
+      # ------------------------------------------------------------------------
+      - name: Provision Dual VPN Profiles (Privacy-Masked)
+        if: inputs.distribution_mode == 'adhoc' || inputs.distribution_mode == 'testflight'
+        env:
+          MODE: ${{ inputs.distribution_mode }}
+          IS_PUBLIC_REPO: ${{ github.event.repository.private == false }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          CUSTOM_BUNDLE_ID: ${{ secrets.APP_BUNDLE_ID }}
+          ARTIFACT_ENC_PASSWORD: ${{ secrets.ARTIFACT_ENC_PASSWORD }}
+          APPLE_DISTRIBUTION_P12_BASE64: ${{ secrets.APPLE_DISTRIBUTION_P12_BASE64 }}
+          APPLE_P12_PASSWORD: ${{ secrets.APPLE_P12_PASSWORD }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_TEAM_ID:-}" ] || [ -z "${APPLE_DISTRIBUTION_P12_BASE64:-}" ] || [ -z "${ASC_KEY_ID:-}" ]; then
+            echo "::error::Missing required signing secrets (APPLE_TEAM_ID, APPLE_DISTRIBUTION_P12_BASE64, ASC_KEY_ID, ASC_ISSUER_ID, ASC_PRIVATE_KEY_BASE64)."
+            exit 1
+          fi
+          if [ "$MODE" = "adhoc" ] && [ "$IS_PUBLIC_REPO" = "true" ] && [ -z "${ARTIFACT_ENC_PASSWORD:-}" ]; then
+            echo "::error::ARTIFACT_ENC_PASSWORD secret is required for Ad-Hoc builds in a public repository so device UDIDs and Team ID inside embedded.mobileprovision are never exposed."
+            exit 1
+          fi
+
+          BUNDLE_ID="${CUSTOM_BUNDLE_ID:-app.concord.ios}"
+          echo "::add-mask::$APPLE_TEAM_ID"
+          if [ -n "${CUSTOM_BUNDLE_ID:-}" ]; then
+            echo "::add-mask::$CUSTOM_BUNDLE_ID"
+          fi
+
+          CERT_PATH="$RUNNER_TEMP/apple_distribution.p12"
+          CERT_PEM="$RUNNER_TEMP/apple_distribution.pem"
+          WWDR_PATH="$RUNNER_TEMP/AppleWWDRCAG3.cer"
+          MAIN_PP="$RUNNER_TEMP/concord_main.mobileprovision"
+          TUNNEL_PP="$RUNNER_TEMP/concord_tunnel.mobileprovision"
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          echo "::add-mask::$KEYCHAIN_PASS"
+
+          echo -n "$APPLE_DISTRIBUTION_P12_BASE64" | base64 --decode -o "$CERT_PATH"
+          curl -fsSL https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer -o "$WWDR_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          security import "$WWDR_PATH" -k "$KEYCHAIN_PATH" -T /usr/bin/codesign >/dev/null
+          security import "$CERT_PATH" -P "$APPLE_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH" >/dev/null
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH" >/dev/null
+          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+          openssl pkcs12 -in "$CERT_PATH" -passin env:APPLE_P12_PASSWORD -clcerts -nokeys -out "$CERT_PEM" -legacy 2>/dev/null || \
+            openssl pkcs12 -in "$CERT_PATH" -passin env:APPLE_P12_PASSWORD -clcerts -nokeys -out "$CERT_PEM" 2>/dev/null
+          CERT_SERIAL=$(openssl x509 -in "$CERT_PEM" -noout -serial | cut -d'=' -f2 | tr '[:lower:]' '[:upper:]' | sed 's/^0*//')
+          [ -n "$CERT_SERIAL" ] && echo "::add-mask::$CERT_SERIAL"
+          export CERT_SERIAL MAIN_PP TUNNEL_PP BUNDLE_ID
+
+          python3 -m venv "$RUNNER_TEMP/asc-venv"
+          "$RUNNER_TEMP/asc-venv/bin/pip" install --quiet pyjwt cryptography requests
+
+          "$RUNNER_TEMP/asc-venv/bin/python" - <<'PY'
+          import base64, os, time, jwt, requests
+
+          key_id = os.environ["ASC_KEY_ID"].strip()
+          issuer_id = os.environ["ASC_ISSUER_ID"].strip()
+          priv_key = base64.b64decode(os.environ["ASC_PRIVATE_KEY_BASE64"]).decode("utf-8")
+          mode = os.environ["MODE"]
+          bundle_id = os.environ["BUNDLE_ID"].strip()
+          tunnel_bundle_id = f"{bundle_id}.tunnel"
+          target_serial = os.environ.get("CERT_SERIAL", "")
+          main_pp = os.environ["MAIN_PP"]
+          tunnel_pp = os.environ["TUNNEL_PP"]
+
+          now = int(time.time())
+          token = jwt.encode(
+              {"iss": issuer_id, "iat": now, "exp": now + 900, "aud": "appstoreconnect-v1"},
+              priv_key,
+              algorithm="ES256",
+              headers={"kid": key_id, "typ": "JWT"},
+          )
+          hdrs = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+          base = "https://api.appstoreconnect.apple.com/v1"
+
+          def api_get(path, params=None):
+              r = requests.get(base + path, headers=hdrs, params=params, timeout=25)
+              r.raise_for_status()
+              return r.json()
+
+          def ensure_bundle_with_ne(identifier, label):
+              b_res = api_get("/bundleIds", {"filter[identifier]": identifier})
+              exact = [b for b in b_res.get("data", []) if b["attributes"]["identifier"] == identifier]
+              if exact:
+                  bid = exact[0]["id"]
+              else:
+                  r = requests.post(
+                      base + "/bundleIds",
+                      headers=hdrs,
+                      json={"data": {"type": "bundleIds", "attributes": {"identifier": identifier, "name": label, "platform": "IOS"}}},
+                      timeout=25,
+                  )
+                  r.raise_for_status()
+                  bid = r.json()["data"]["id"]
+
+              caps = api_get(f"/bundleIds/{bid}/bundleIdCapabilities").get("data", [])
+              cap_types = [c["attributes"]["capabilityType"] for c in caps]
+              if "NETWORK_EXTENSIONS" not in cap_types:
+                  cr = requests.post(
+                      base + "/bundleIdCapabilities",
+                      headers=hdrs,
+                      json={
+                          "data": {
+                              "type": "bundleIdCapabilities",
+                              "attributes": {"capabilityType": "NETWORK_EXTENSIONS"},
+                              "relationships": {"bundleId": {"data": {"type": "bundleIds", "id": bid}}},
+                          }
+                      },
+                      timeout=25,
+                  )
+                  cr.raise_for_status()
+              return bid
+
+          main_bid = ensure_bundle_with_ne(bundle_id, "Concord iOS")
+          tunnel_bid = ensure_bundle_with_ne(tunnel_bundle_id, "Concord iOS Tunnel")
+
+          certs = api_get("/certificates", {"limit": 100}).get("data", [])
+          matched_cert_id = None
+          for c in certs:
+              sn = (c["attributes"].get("serialNumber") or "").upper().lstrip("0")
+              if target_serial and sn == target_serial:
+                  matched_cert_id = c["id"]
+                  break
+          if not matched_cert_id:
+              dist_certs = [c for c in certs if "DISTRIBUTION" in (c["attributes"].get("certificateType") or "")]
+              matched_cert_id = dist_certs[0]["id"]
+
+          prof_type = "IOS_APP_ADHOC" if mode == "adhoc" else "IOS_APP_STORE"
+          suffix = "AdHoc" if mode == "adhoc" else "AppStore"
+          dev_rels = []
+          if mode == "adhoc":
+              devs = api_get("/devices", {"filter[platform]": "IOS", "filter[status]": "ENABLED", "limit": 200}).get("data", [])
+              dev_rels = [{"type": "devices", "id": d["id"]} for d in devs]
+
+          def issue_profile(prof_name, bid, out_path):
+              existing = api_get("/profiles", {"filter[name]": prof_name}).get("data", [])
+              for ep in existing:
+                  if ep["attributes"]["name"] == prof_name:
+                      requests.delete(f"{base}/profiles/{ep['id']}", headers=hdrs, timeout=20)
+              rels = {
+                  "bundleId": {"data": {"type": "bundleIds", "id": bid}},
+                  "certificates": {"data": [{"type": "certificates", "id": matched_cert_id}]},
+              }
+              if mode == "adhoc":
+                  rels["devices"] = {"data": dev_rels}
+              cr = requests.post(
+                  base + "/profiles",
+                  headers=hdrs,
+                  json={
+                      "data": {
+                          "type": "profiles",
+                          "attributes": {"name": prof_name, "profileType": prof_type},
+                          "relationships": rels,
+                      }
+                  },
+                  timeout=25,
+              )
+              cr.raise_for_status()
+              raw = base64.b64decode(cr.json()["data"]["attributes"]["profileContent"])
+              with open(out_path, "wb") as f:
+                  f.write(raw)
+
+          issue_profile(f"Concord CI Main {suffix}", main_bid, main_pp)
+          issue_profile(f"Concord CI Tunnel {suffix}", tunnel_bid, tunnel_pp)
+          print("Dual provisioning profiles issued.")
+          PY
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+
+          install_pp() {
+            local pp_file="$1"
+            local plist_out="$2"
+            security cms -D -i "$pp_file" > "$plist_out"
+            local uuid
+            uuid=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$plist_out")
+            cp "$pp_file" "$HOME/Library/MobileDevice/Provisioning Profiles/${uuid}.mobileprovision"
+            cp "$pp_file" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/${uuid}.mobileprovision"
+            echo "$uuid"
+          }
+
+          MAIN_UUID=$(install_pp "$MAIN_PP" "$RUNNER_TEMP/concord_main_pp.plist")
+          TUNNEL_UUID=$(install_pp "$TUNNEL_PP" "$RUNNER_TEMP/concord_tunnel_pp.plist")
+          echo "::add-mask::$MAIN_UUID"
+          echo "::add-mask::$TUNNEL_UUID"
+
+          echo "RESOLVED_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
+          echo "RESOLVED_TEAM_ID=$APPLE_TEAM_ID" >> "$GITHUB_ENV"
+          echo "MAIN_PROFILE_UUID=$MAIN_UUID" >> "$GITHUB_ENV"
+          echo "TUNNEL_PROFILE_UUID=$TUNNEL_UUID" >> "$GITHUB_ENV"
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+
+      - name: Archive & Export Signed IPA
+        if: inputs.distribution_mode == 'adhoc' || inputs.distribution_mode == 'testflight'
+        run: |
+          set -euo pipefail
+          BUILD_NUM="${{ github.run_number }}"
+          VERSION="${{ inputs.marketing_version || '1.0.0' }}"
+
+          xcodebuild archive \
+            -project Concord.xcodeproj \
+            -scheme Concord \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/Concord.xcarchive" \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+            DEVELOPMENT_TEAM="$RESOLVED_TEAM_ID" \
+            APP_BUNDLE_ID="$RESOLVED_BUNDLE_ID" \
+            MAIN_PROFILE_UUID="$MAIN_PROFILE_UUID" \
+            TUNNEL_PROFILE_UUID="$TUNNEL_PROFILE_UUID"
+
+          EXPORT_METHOD="release-testing"
+          if [ "${{ inputs.distribution_mode }}" = "testflight" ]; then
+            EXPORT_METHOD="app-store-connect"
+          fi
+
+          EXPORT_PLIST="$RUNNER_TEMP/ExportOptions.plist"
+          cat > "$EXPORT_PLIST" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>${EXPORT_METHOD}</string>
+            <key>destination</key><string>export</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>teamID</key><string>${RESOLVED_TEAM_ID}</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${RESOLVED_BUNDLE_ID}</key><string>${MAIN_PROFILE_UUID}</string>
+              <key>${RESOLVED_BUNDLE_ID}.tunnel</key><string>${TUNNEL_PROFILE_UUID}</string>
+            </dict>
+            <key>stripSwiftSymbols</key><true/>
+            <key>compileBitcode</key><false/>
+            <key>thinning</key><string>&lt;none&gt;</string>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$EXPORT_PLIST" >/dev/null
+
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Concord.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$EXPORT_PLIST"
+
+          IPA_FILE="$(ls "$RUNNER_TEMP"/export/*.ipa | head -n 1)"
+          UNPACK_DIR="$RUNNER_TEMP/ipa_inspect"
+          rm -rf "$UNPACK_DIR"
+          unzip -q "$IPA_FILE" -d "$UNPACK_DIR"
+          APP="$UNPACK_DIR/Payload/Concord.app"
+          APPEX="$APP/PlugIns/PacketTunnel.appex"
+
+          # Verify code signature & entitlements silently without printing Team ID / Bundle ID to public logs
+          codesign --verify --deep --strict "$APP"
+          codesign -d --entitlements :- "$APP" > "$RUNNER_TEMP/app.ent.plist" 2>/dev/null
+          codesign -d --entitlements :- "$APPEX" > "$RUNNER_TEMP/appex.ent.plist" 2>/dev/null
+          for ent in "$RUNNER_TEMP/app.ent.plist" "$RUNNER_TEMP/appex.ent.plist"; do
+            grep -q "packet-tunnel-provider" "$ent"
+            grep -q "${RESOLVED_BUNDLE_ID}.shared" "$ent"
+          done
+          rm -rf "$UNPACK_DIR" "$RUNNER_TEMP/app.ent.plist" "$RUNNER_TEMP/appex.ent.plist"
+          echo "Signed IPA verified."
+
+      - name: Encrypt Signed Ad-Hoc IPA for Public Artifact
+        if: inputs.distribution_mode == 'adhoc'
+        env:
+          ARTIFACT_ENC_PASSWORD: ${{ secrets.ARTIFACT_ENC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          OPENSSL=openssl
+          for candidate in /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
+            if [ -x "$candidate" ]; then OPENSSL="$candidate"; break; fi
+          done
+          IPA_FILE="$(ls "$RUNNER_TEMP"/export/*.ipa | head -n 1)"
+          mkdir -p "$RUNNER_TEMP/encrypted_out"
+          if [ -n "${ARTIFACT_ENC_PASSWORD:-}" ]; then
+            "$OPENSSL" enc -aes-256-cbc -salt -pbkdf2 -iter 100000 -md sha256 \
+              -in "$IPA_FILE" \
+              -out "$RUNNER_TEMP/encrypted_out/Concord-adhoc.ipa.enc" \
+              -pass env:ARTIFACT_ENC_PASSWORD
+            rm -f "$IPA_FILE"
+            ls -lh "$RUNNER_TEMP/encrypted_out/Concord-adhoc.ipa.enc"
+          else
+            cp "$IPA_FILE" "$RUNNER_TEMP/encrypted_out/Concord-adhoc.ipa"
+          fi
+
+      - name: Upload Ad-Hoc Artifact
+        if: inputs.distribution_mode == 'adhoc'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Concord-adhoc-build-${{ github.run_number }}
+          path: ${{ runner.temp }}/encrypted_out/*
+          retention-days: 7
+
+      - name: Upload Directly to TestFlight (No Public Artifact)
+        if: inputs.distribution_mode == 'testflight'
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          KEY_FILE="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          echo -n "$ASC_PRIVATE_KEY_BASE64" | base64 --decode -o "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+
+          IPA_PATH="$(ls "$RUNNER_TEMP"/export/*.ipa | head -n 1)"
+          xcrun altool --upload-app \
+            --type ios \
+            --file "$IPA_PATH" \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID"
+
+      - name: Clean up sensitive material
+        if: always()
+        run: |
+          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+          for uuid in "${MAIN_PROFILE_UUID:-}" "${TUNNEL_PROFILE_UUID:-}"; do
+            [ -n "$uuid" ] || continue
+            rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/$uuid.mobileprovision" \
+                  "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/$uuid.mobileprovision"
+          done
+          rm -rf "$HOME/.appstoreconnect/private_keys" \
+                 "$RUNNER_TEMP/concord-src" \
+                 "$RUNNER_TEMP/Concord.xcarchive" \
+                 "$RUNNER_TEMP/export" \
+                 "$RUNNER_TEMP/unsigned_stage" \
+                 "$RUNNER_TEMP/apple_distribution.p12" \
+                 "$RUNNER_TEMP/apple_distribution.pem" \
+                 "$RUNNER_TEMP"/concord_*.mobileprovision \
+                 "$RUNNER_TEMP"/concord_*_pp.plist \
+                 "$RUNNER_TEMP/ipa_inspect" \
+                 "$RUNNER_TEMP/ExportOptions.plist" || true

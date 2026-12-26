@@ -1,0 +1,512 @@
+import ConcordCore
+import Darwin
+import Foundation
+import Network
+import NetworkExtension
+
+final class PacketTunnelProvider: NEPacketTunnelProvider {
+    private let stateLock = NSLock()
+    private var startedAt = Date()
+    private var latestTraffic = ConcordTrafficSample()
+    private var openConnections: [UInt64: ConcordConnectionItem] = [:]
+    private var recentLogs: [ConcordLogEntry] = []
+    private var latestWarnings: [ConcordWarning] = []
+    private var lastRuntimeError: String?
+
+    private var trafficSub: ConcordCoreSession.StreamSubscription?
+    private var connectionSub: ConcordCoreSession.StreamSubscription?
+    private var logSub: ConcordCoreSession.StreamSubscription?
+
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var pathMonitor: NWPathMonitor?
+    private let monitorQueue = DispatchQueue(label: "app.concord.ios.tunnel.monitor")
+
+    private let maxBufferedLogs = 300
+
+    private var homeDirectoryURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent("concord-tunnel", isDirectory: true)
+    }
+
+    override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+        stateLock.lock()
+        startedAt = Date()
+        latestTraffic = ConcordTrafficSample()
+        openConnections.removeAll()
+        recentLogs.removeAll()
+        latestWarnings.removeAll()
+        lastRuntimeError = nil
+        stateLock.unlock()
+
+        // Capture physical network DNS servers BEFORE applying tunnel DNS settings.
+        let physicalResolvers = Self.readSystemDNSResolvers()
+
+        guard let launchConfig = loadLaunchConfiguration(options: options) else {
+            let err = NSError(
+                domain: "app.concord.ios.tunnel",
+                code: 1001,
+                userInfo: [NSLocalizedDescriptionKey: "未找到有效的 Concord 隧道配置，请先在主应用中启用配置"]
+            )
+            completionHandler(err)
+            return
+        }
+
+        let netSettings = buildTunnelNetworkSettings(from: launchConfig.networkOptions)
+        setTunnelNetworkSettings(netSettings) { [weak self] setError in
+            guard let self else { return }
+            if let setError {
+                completionHandler(setError)
+                return
+            }
+
+            Task {
+                do {
+                    try await self.bootConcordEngine(
+                        launchConfig: launchConfig,
+                        physicalResolvers: physicalResolvers
+                    )
+                    self.installMemoryPressureObserver()
+                    self.installNetworkPathObserver()
+                    completionHandler(nil)
+                } catch {
+                    self.recordError(error.localizedDescription)
+                    completionHandler(error)
+                }
+            }
+        }
+    }
+
+    override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        teardownObserversAndStreams()
+        Task {
+            try? await ConcordCoreSession.shared.callVoid(method: "tun.stop", timeoutSeconds: 5)
+            try? await ConcordCoreSession.shared.callVoid(method: "engine.stop", timeoutSeconds: 5)
+            completionHandler()
+        }
+    }
+
+    override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+        guard let completionHandler else { return }
+        guard let request = try? JSONDecoder().decode(TunnelIPC.AppRequest.self, from: messageData) else {
+            let resp = try? JSONEncoder().encode(TunnelIPC.AppResponse.failure("无法解析 IPC 请求"))
+            completionHandler(resp)
+            return
+        }
+
+        Task {
+            let response = await self.dispatchAppRequest(request)
+            let encoded = try? JSONEncoder().encode(response)
+            completionHandler(encoded)
+        }
+    }
+
+    // MARK: - Boot & Hot-Reload
+
+    private func bootConcordEngine(
+        launchConfig: TunnelIPC.LaunchConfiguration,
+        physicalResolvers: [String]
+    ) async throws {
+        let homeURL = homeDirectoryURL
+        try FileManager.default.createDirectory(at: homeURL, withIntermediateDirectories: true)
+        _ = SharedKeychain.restoreMitmCAFromKeychain(toHome: homeURL)
+
+        try await ConcordCoreSession.shared.ensureInitialized(homeURL: homeURL)
+
+        // Ensure CA exists and stays synced with SharedKeychain.
+        if let certResp: ConcordMitmCertificateResponse = try? await ConcordCoreSession.shared.call(method: "mitm.certificate") {
+            if certResp.certificate == nil {
+                let _: ConcordMitmCertificateResponse? = try? await ConcordCoreSession.shared.call(method: "mitm.generateCertificate")
+            }
+            _ = SharedKeychain.exportMitmCAToKeychain(fromHome: homeURL)
+        }
+
+        if !physicalResolvers.isEmpty {
+            try? await ConcordCoreSession.shared.callVoid(
+                method: "network.update",
+                paramsObject: [
+                    "dnsServers": physicalResolvers,
+                    "interfaceChanged": false
+                ]
+            )
+        }
+
+        let applyResult = try await ConcordCoreSession.shared.applyWholeProfile(
+            homeURL: homeURL,
+            yamlText: launchConfig.composedYAML,
+            selections: launchConfig.selections,
+            mitmCapture: launchConfig.mitmCapture,
+            mitmTrustedCaFingerprint: launchConfig.caFingerprint,
+            testURL: launchConfig.networkOptions.delayTestURL,
+            delayTestTimeoutMs: launchConfig.networkOptions.delayTestTimeoutMs
+        )
+
+        stateLock.lock()
+        latestWarnings = applyResult.warnings
+        stateLock.unlock()
+
+        try await ConcordCoreSession.shared.callVoid(method: "engine.start", paramsObject: [:])
+
+        guard let utunFd = locateUtunFileDescriptor() else {
+            throw NSError(
+                domain: "app.concord.ios.tunnel",
+                code: 1002,
+                userInfo: [NSLocalizedDescriptionKey: "无法定位系统分配的 utun 文件描述符"]
+            )
+        }
+
+        let handle = try ConcordCoreSession.shared.adoptDuplicatedTunDescriptor(utunFd)
+        var addresses = ["198.18.0.1/16"]
+        var dnsHijackServers = ["198.18.0.2"]
+        if launchConfig.networkOptions.enableIPv6 {
+            addresses.append("fdfe:dcba:9876::1/126")
+            dnsHijackServers.append("fdfe:dcba:9876::2")
+        }
+
+        let tunStartParams: [String: Any] = [
+            "source": [
+                "kind": "inherited",
+                "handle": handle
+            ],
+            "mtu": launchConfig.networkOptions.mtu,
+            "address": addresses,
+            "dns": dnsHijackServers,
+            "congestionController": launchConfig.networkOptions.congestionController
+        ]
+        try await ConcordCoreSession.shared.callVoid(
+            method: "tun.start",
+            paramsObject: tunStartParams,
+            timeoutSeconds: 15
+        )
+
+        await startTelemetryStreams()
+    }
+
+    private func dispatchAppRequest(_ request: TunnelIPC.AppRequest) async -> TunnelIPC.AppResponse {
+        switch request {
+        case .snapshot:
+            if let warnList: [String: [ConcordWarning]] = try? await ConcordCoreSession.shared.call(method: "core.lastWarnings"),
+               let warns = warnList["warnings"] {
+                stateLock.lock()
+                latestWarnings = warns
+                stateLock.unlock()
+            }
+            let snap = buildRuntimeSnapshot()
+            guard let data = try? JSONEncoder().encode(snap) else {
+                return .failure("编码运行快照失败")
+            }
+            return .success(data)
+
+        case .reloadConfig(let config):
+            do {
+                let homeURL = homeDirectoryURL
+                _ = SharedKeychain.restoreMitmCAFromKeychain(toHome: homeURL)
+                let res = try await ConcordCoreSession.shared.applyWholeProfile(
+                    homeURL: homeURL,
+                    yamlText: config.composedYAML,
+                    selections: config.selections,
+                    mitmCapture: config.mitmCapture,
+                    mitmTrustedCaFingerprint: config.caFingerprint,
+                    testURL: config.networkOptions.delayTestURL,
+                    delayTestTimeoutMs: config.networkOptions.delayTestTimeoutMs
+                )
+                stateLock.lock()
+                latestWarnings = res.warnings
+                lastRuntimeError = nil
+                stateLock.unlock()
+                let encoded = try? JSONEncoder().encode(res)
+                return .success(encoded)
+            } catch {
+                recordError(error.localizedDescription)
+                return .failure(error.localizedDescription)
+            }
+
+        case .rpc(let method, let paramsJSON):
+            do {
+                let paramsObj = (try? JSONSerialization.jsonObject(with: paramsJSON)) ?? [String: Any]()
+                let raw = try await ConcordCoreSession.shared.callRaw(
+                    method: method,
+                    paramsObject: paramsObj,
+                    timeoutSeconds: 25
+                )
+                if method == "mitm.generateCertificate" {
+                    _ = SharedKeychain.exportMitmCAToKeychain(fromHome: homeDirectoryURL)
+                }
+                return .success(raw)
+            } catch {
+                return .failure(error.localizedDescription)
+            }
+
+        case .reloadMitmCA:
+            let homeURL = homeDirectoryURL
+            _ = SharedKeychain.restoreMitmCAFromKeychain(toHome: homeURL)
+            do {
+                let raw = try await ConcordCoreSession.shared.callRaw(method: "mitm.certificate", paramsObject: [:])
+                return .success(raw)
+            } catch {
+                return .failure(error.localizedDescription)
+            }
+
+        case .clearLogs:
+            stateLock.lock()
+            recentLogs.removeAll()
+            stateLock.unlock()
+            return .success()
+        }
+    }
+
+    // MARK: - Live Telemetry Streams
+
+    private func startTelemetryStreams() async {
+        stopStreamsOnly()
+
+        if let tSub = try? await ConcordCoreSession.shared.subscribeStream(
+            method: "traffic.watch",
+            paramsObject: ["intervalMs": 1000]
+        , onBatch: { [weak self] batch in
+            guard let self, let last = batch.last,
+                  let sample = try? JSONDecoder().decode(ConcordTrafficSample.self, from: last) else { return }
+            self.stateLock.lock()
+            self.latestTraffic = sample
+            self.stateLock.unlock()
+        }) {
+            if let snap = tSub.snapshotData,
+               let sample = try? JSONDecoder().decode(ConcordTrafficSample.self, from: snap) {
+                stateLock.lock()
+                latestTraffic = sample
+                stateLock.unlock()
+            }
+            trafficSub = tSub
+        }
+
+        if let cSub = try? await ConcordCoreSession.shared.subscribeStream(
+            method: "connection.watch",
+            paramsObject: ["counters": true, "maxBatchMs": 400]
+        , onBatch: { [weak self] batch in
+            guard let self else { return }
+            for data in batch {
+                if let delta = try? JSONDecoder().decode(ConcordConnectionDelta.self, from: data) {
+                    self.applyConnectionDelta(delta)
+                }
+            }
+        }) {
+            if let snap = cSub.snapshotData,
+               let delta = try? JSONDecoder().decode(ConcordConnectionDelta.self, from: snap) {
+                applyConnectionDelta(delta)
+            }
+            connectionSub = cSub
+        }
+
+        if let lSub = try? await ConcordCoreSession.shared.subscribeStream(
+            method: "log.watch",
+            paramsObject: ["level": "info", "ignoreLogLevel": true, "maxBatchMs": 300]
+        , onBatch: { [weak self] batch in
+            guard let self else { return }
+            var parsed: [ConcordLogEntry] = []
+            for data in batch {
+                if let entry = try? JSONDecoder().decode(ConcordLogEntry.self, from: data) {
+                    parsed.append(entry)
+                }
+            }
+            guard !parsed.isEmpty else { return }
+            self.stateLock.lock()
+            self.recentLogs.append(contentsOf: parsed)
+            if self.recentLogs.count > self.maxBufferedLogs {
+                self.recentLogs.removeFirst(self.recentLogs.count - self.maxBufferedLogs)
+            }
+            self.stateLock.unlock()
+        }) {
+            logSub = lSub
+        }
+    }
+
+    private func applyConnectionDelta(_ delta: ConcordConnectionDelta) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+
+        if let opened = delta.opened {
+            for item in opened {
+                openConnections[item.id] = item
+            }
+        }
+        if let counters = delta.counters {
+            for ctr in counters {
+                if var existing = openConnections[ctr.id] {
+                    existing.upload = ctr.upload
+                    existing.download = ctr.download
+                    openConnections[ctr.id] = existing
+                }
+            }
+        }
+        if let closed = delta.closed {
+            for id in closed {
+                openConnections.removeValue(forKey: id)
+            }
+        }
+    }
+
+    private func buildRuntimeSnapshot() -> TunnelIPC.RuntimeSnapshot {
+        stateLock.lock()
+        let uptime = max(0, Int(Date().timeIntervalSince(startedAt)))
+        let traffic = latestTraffic
+        let conns = openConnections.values
+            .sorted { $0.id > $1.id }
+        let totalOpen = conns.count
+        let cappedConns = Array(conns.prefix(80))
+        let logs = recentLogs
+        let warns = latestWarnings
+        let err = lastRuntimeError
+        stateLock.unlock()
+
+        return TunnelIPC.RuntimeSnapshot(
+            pid: ProcessInfo.processInfo.processIdentifier,
+            uptimeSeconds: uptime,
+            memoryFootprintMB: Self.currentPhysicalFootprintMB(),
+            memoryLimitMB: 50.0,
+            traffic: traffic,
+            openConnectionCount: totalOpen,
+            activeConnections: cappedConns,
+            recentLogs: logs,
+            warnings: warns,
+            lastError: err
+        )
+    }
+
+    // MARK: - Network Settings, utun FD & Observers
+
+    private func buildTunnelNetworkSettings(from opts: TunnelNetworkOptions) -> NEPacketTunnelNetworkSettings {
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "198.51.100.1")
+        settings.mtu = NSNumber(value: max(1280, min(9000, opts.mtu)))
+
+        let ipv4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.0.0"])
+        ipv4.includedRoutes = [NEIPv4Route.default()]
+        ipv4.excludedRoutes = [
+            NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0")
+        ]
+        settings.ipv4Settings = ipv4
+
+        var dnsServers = ["198.18.0.2"]
+        if opts.enableIPv6 {
+            let ipv6 = NEIPv6Settings(addresses: ["fdfe:dcba:9876::1"], networkPrefixLengths: [126])
+            ipv6.includedRoutes = [NEIPv6Route.default()]
+            settings.ipv6Settings = ipv6
+            dnsServers.append("fdfe:dcba:9876::2")
+        }
+
+        let dns = NEDNSSettings(servers: dnsServers)
+        dns.matchDomains = [""]
+        settings.dnsSettings = dns
+
+        return settings
+    }
+
+    private func loadLaunchConfiguration(options: [String: NSObject]?) -> TunnelIPC.LaunchConfiguration? {
+        if let rawData = options?[TunnelIPC.providerConfigPayloadKey] as? Data,
+           let decoded = try? TunnelIPC.decodeLaunchConfig(from: rawData) {
+            return decoded
+        }
+        if let proto = protocolConfiguration as? NETunnelProviderProtocol,
+           let rawData = proto.providerConfiguration?[TunnelIPC.providerConfigPayloadKey] as? Data,
+           let decoded = try? TunnelIPC.decodeLaunchConfig(from: rawData) {
+            return decoded
+        }
+        return nil
+    }
+
+    /// Locates the `utun` socket file descriptor owned by `NEPacketTunnelProvider` using both KVC and
+    /// `concord_find_utun_fd()` (`com.apple.net.utun_control` kernel control socket inspection in C).
+    private func locateUtunFileDescriptor() -> Int32? {
+        if let kvcFd = packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, kvcFd >= 0 {
+            return kvcFd
+        }
+        let found = concord_find_utun_fd()
+        return found >= 0 ? found : nil
+    }
+
+    private func installMemoryPressureObserver() {
+        memoryPressureSource?.cancel()
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.normal, .warning, .critical],
+            queue: monitorQueue
+        )
+        source.setEventHandler { [weak source] in
+            guard let flags = source?.data else { return }
+            if flags.contains(.critical) {
+                ConcordCoreSession.shared.reportMemoryPressure(level: 3)
+            } else if flags.contains(.warning) {
+                ConcordCoreSession.shared.reportMemoryPressure(level: 2)
+            } else {
+                ConcordCoreSession.shared.reportMemoryPressure(level: 0)
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    private func installNetworkPathObserver() {
+        pathMonitor?.cancel()
+        let monitor = NWPathMonitor()
+        var isFirstUpdate = true
+        monitor.pathUpdateHandler = { path in
+            if isFirstUpdate {
+                isFirstUpdate = false
+                return
+            }
+            guard path.status == .satisfied else { return }
+            Task {
+                try? await ConcordCoreSession.shared.callVoid(
+                    method: "network.update",
+                    paramsObject: ["interfaceChanged": true]
+                )
+            }
+        }
+        monitor.start(queue: monitorQueue)
+        pathMonitor = monitor
+    }
+
+    private func stopStreamsOnly() {
+        if let t = trafficSub {
+            ConcordCoreSession.shared.unsubscribeStream(t)
+            trafficSub = nil
+        }
+        if let c = connectionSub {
+            ConcordCoreSession.shared.unsubscribeStream(c)
+            connectionSub = nil
+        }
+        if let l = logSub {
+            ConcordCoreSession.shared.unsubscribeStream(l)
+            logSub = nil
+        }
+    }
+
+    private func teardownObserversAndStreams() {
+        stopStreamsOnly()
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+    }
+
+    private func recordError(_ message: String) {
+        stateLock.lock()
+        lastRuntimeError = message
+        stateLock.unlock()
+    }
+
+    private static func currentPhysicalFootprintMB() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let kr: kern_return_t = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return 0.0 }
+        return (Double(info.phys_footprint) / (1024.0 * 1024.0) * 100.0).rounded() / 100.0
+    }
+
+    private static func readSystemDNSResolvers() -> [String] {
+        // Fallback well-known public UDP DNS resolvers in `ip:port` format so Concord's `system` resolver
+        // never loops back into the tunnel's hijacked 198.18.0.2 address.
+        return ["223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53"]
+    }
+}

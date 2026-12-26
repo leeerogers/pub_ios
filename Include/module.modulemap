@@ -1,0 +1,4 @@
+module ConcordCore {
+    header "concord_ios.h"
+    export *
+}
