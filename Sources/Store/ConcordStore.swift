@@ -80,6 +80,7 @@ final class ConcordStore: ObservableObject {
     @Published var tailscaleSettings = ManagedTailscaleSettings()
     @Published var tailscaleStatus: ConcordMeshStatus?
     @Published var peerPingResults: [String: ConcordMeshPingResult] = [:]
+    @Published var isRequestingTailscaleLogin: Bool = false
 
     @Published var mcpSettings = ManagedMcpSettings()
 
@@ -502,6 +503,7 @@ final class ConcordStore: ObservableObject {
             pollingTask = nil
             runtimeSnapshot = nil
             tailscaleStatus = nil
+            isRequestingTailscaleLogin = false
             coreStatsBreakdown = nil
             downRateHistory = Array(repeating: 0, count: 48)
             upRateHistory = Array(repeating: 0, count: 48)
@@ -563,34 +565,100 @@ final class ConcordStore: ObservableObject {
         }
     }
 
-    func startTailscaleInteractiveLogin() async {
+    func startTailscaleInteractiveLogin(forceNewLink: Bool = false) async {
         guard isConnected else {
             errorMessage = "请先启动 Concord 隧道后再执行 Tailscale 交互式登录"
             return
         }
+
+        // 1. Check if tsnet already fetched an interactive login URL without restarting the backend.
+        await refreshTailscaleStatus()
+        if !forceNewLink {
+            if let readyStr = tailscaleStatus?.login.url ?? runtimeSnapshot?.tailscaleBrief?.loginURL,
+               !readyStr.isEmpty,
+               let readyURL = URL(string: readyStr) {
+                await UIApplication.shared.open(readyURL)
+                return
+            }
+            if tailscaleStatus?.state == "running", tailscaleStatus?.own != nil {
+                showBanner("Tailscale 已登录并在线")
+                return
+            }
+        }
+
+        guard !isRequestingTailscaleLogin else { return }
+        isRequestingTailscaleLogin = true
+        defer { isRequestingTailscaleLogin = false }
+
         do {
-            _ = try await callTunnelRPC(method: "mesh.login", params: ["network": "tailscale"])
-            for _ in 0..<10 {
-                try? await Task.sleep(nanoseconds: 600_000_000)
+            // Only invoke `mesh.login` when explicitly requesting a fresh link or when tsnet is not already fetching one.
+            let currentLoginPhase = tailscaleStatus?.login.state ?? "idle"
+            if forceNewLink || currentLoginPhase != "fetching" {
+                do {
+                    _ = try await callTunnelRPC(method: "mesh.login", params: ["network": "tailscale"])
+                } catch {
+                    // If tsnet transitioned to ready or running in the meantime, continue polling status.
+                    await refreshTailscaleStatus()
+                    if let readyStr = tailscaleStatus?.login.url,
+                       !readyStr.isEmpty,
+                       let readyURL = URL(string: readyStr) {
+                        await UIApplication.shared.open(readyURL)
+                        return
+                    }
+                    if tailscaleStatus?.state == "running" {
+                        showBanner("Tailscale 已登录并在线")
+                        return
+                    }
+                    throw error
+                }
+            }
+
+            // Wait up to 25 seconds (50 x 0.5s) for controlplane handshake over cellular / proxy.
+            for _ in 0..<50 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard isConnected else { return }
                 await refreshTailscaleStatus()
-                if let urlStr = tailscaleStatus?.login.url,
+                if let urlStr = tailscaleStatus?.login.url ?? runtimeSnapshot?.tailscaleBrief?.loginURL,
                    !urlStr.isEmpty,
                    let url = URL(string: urlStr) {
                     await UIApplication.shared.open(url)
                     return
                 }
-                if tailscaleStatus?.state == "running" {
+                if tailscaleStatus?.state == "running", tailscaleStatus?.own != nil {
                     showBanner("Tailscale 已登录并在线")
                     return
                 }
+                if tailscaleStatus?.login.state == "failed",
+                   let err = tailscaleStatus?.login.error,
+                   !err.isEmpty {
+                    let proxyHint = tailscaleSettings.dialerProxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? "\n\n提示：当前「前置拨号代理」为空（直连），若国内蜂窝网络直连 Tailscale 控制端受阻，建议将「前置拨号代理」设为 Proxy 后重试。"
+                        : ""
+                    errorMessage = "获取 Tailscale 授权链接失败：\(err)\(proxyHint)"
+                    return
+                }
             }
+
             if let err = tailscaleStatus?.login.error, !err.isEmpty {
-                errorMessage = "获取登录链接失败：\(err)"
+                errorMessage = "获取 Tailscale 授权链接失败：\(err)"
+            } else if tailscaleSettings.dialerProxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                errorMessage = "连接 Tailscale 控制端超时（当前为直连模式）。建议在上方「前置拨号代理」中选择 Proxy 走代理连接控制端后再点授权。"
             } else {
-                showBanner("正在向控制服务器申请登录链接，请稍后点刷新打开")
+                errorMessage = "连接 Tailscale 控制端超时，请检查当前代理节点连通性后重试。"
             }
         } catch {
             errorMessage = "请求 Tailscale 登录失败：\(error.localizedDescription)"
+        }
+    }
+
+    func applyTailscaleDialerProxy(_ proxyName: String) async {
+        tailscaleSettings.dialerProxy = proxyName
+        await hotReloadTunnelIfConnected()
+        await refreshTailscaleStatus()
+        if proxyName.isEmpty {
+            showBanner("Tailscale 控制端已切换为直连")
+        } else {
+            showBanner("Tailscale 控制端已切换走「\(proxyName)」代理")
         }
     }
 

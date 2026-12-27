@@ -8,6 +8,30 @@ struct TailscaleConfigView: View {
     @State private var newInboundPort: String = ""
     @State private var isPingingPeer: String?
 
+    private var candidateDialerGroups: [String] {
+        var names: [String] = []
+        if let pg = store.proxyGroups {
+            for name in pg.order where !names.contains(name) && name.uppercased() != "TAILSCALE" {
+                names.append(name)
+            }
+            for g in pg.groups where !names.contains(g.name) && g.name.uppercased() != "TAILSCALE" {
+                names.append(g.name)
+            }
+        }
+        if names.isEmpty {
+            names.append("Proxy")
+        }
+        return names
+    }
+
+    private var resolvedLoginURL: URL? {
+        if let raw = store.tailscaleStatus?.login.url ?? store.runtimeSnapshot?.tailscaleBrief?.loginURL,
+           !raw.isEmpty {
+            return URL(string: raw)
+        }
+        return nil
+    }
+
     var body: some View {
         Form {
             Section {
@@ -58,10 +82,44 @@ struct TailscaleConfigView: View {
                 }
 
                 LabeledContent("前置拨号代理（可选）") {
-                    TextField("如 Proxy（直连留空）", text: $store.tailscaleSettings.dialerProxy)
-                        .multilineTextAlignment(.trailing)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    HStack(spacing: 8) {
+                        TextField("如 Proxy（直连留空）", text: $store.tailscaleSettings.dialerProxy)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        Menu {
+                            Button {
+                                Task { await store.applyTailscaleDialerProxy("") }
+                            } label: {
+                                HStack {
+                                    Text("直连（不走代理）")
+                                    if store.tailscaleSettings.dialerProxy.isEmpty {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+
+                            Divider()
+
+                            ForEach(candidateDialerGroups, id: \.self) { groupName in
+                                Button {
+                                    Task { await store.applyTailscaleDialerProxy(groupName) }
+                                } label: {
+                                    HStack {
+                                        Text("走策略组：\(groupName)")
+                                        if store.tailscaleSettings.dialerProxy == groupName {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "chevron.up.chevron.down.circle.fill")
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .accessibilityLabel("快速选择前置拨号代理")
+                    }
                 }
 
                 Button("保存并应用 Tailscale 配置") {
@@ -108,13 +166,86 @@ struct TailscaleConfigView: View {
                                 .font(.caption)
                                 .foregroundStyle(.red)
                         }
+                        if let loginErr = st.login.error, !loginErr.isEmpty {
+                            Text("授权服务提示：\(loginErr)")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
 
                         if st.state == "needsLogin" || st.own == nil {
-                            Button {
-                                Task { await store.startTailscaleInteractiveLogin() }
-                            } label: {
-                                Label("打开 Safari 进行 Tailscale 网页授权登录", systemImage: "safari.fill")
-                                    .fontWeight(.medium)
+                            if let authURL = resolvedLoginURL {
+                                Link(destination: authURL) {
+                                    HStack {
+                                        Label("打开 Safari 进行 Tailscale 网页授权登录", systemImage: "safari.fill")
+                                            .fontWeight(.semibold)
+                                        Spacer()
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.caption.weight(.bold))
+                                    }
+                                }
+
+                                Button {
+                                    UIPasteboard.general.string = authURL.absoluteString
+                                    store.showBanner("已复制 Tailscale 授权链接，可粘贴到任意浏览器打开")
+                                } label: {
+                                    HStack {
+                                        Label("复制授权链接", systemImage: "doc.on.doc")
+                                        Spacer()
+                                        Text(authURL.host ?? "login.tailscale.com")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+
+                                Button {
+                                    Task { await store.startTailscaleInteractiveLogin(forceNewLink: true) }
+                                } label: {
+                                    Label("链接已过期？重新生成授权链接", systemImage: "arrow.clockwise")
+                                        .font(.footnote)
+                                }
+                                .disabled(store.isRequestingTailscaleLogin)
+                            } else if st.login.state == "fetching" || store.isRequestingTailscaleLogin {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(spacing: 10) {
+                                        ProgressView()
+                                        Text("正在连接 Tailscale 控制服务器获取授权链接…")
+                                            .font(.footnote)
+                                            .foregroundStyle(.secondary)
+                                    }
+
+                                    if store.tailscaleSettings.dialerProxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        let defaultProxy = store.primaryVisibleGroup?.name ?? candidateDialerGroups.first ?? "Proxy"
+                                        Button {
+                                            Task {
+                                                await store.applyTailscaleDialerProxy(defaultProxy)
+                                            }
+                                        } label: {
+                                            Label("直连获取较慢？一键改走「\(defaultProxy)」代理连接控制端", systemImage: "bolt.horizontal.circle.fill")
+                                                .font(.footnote.weight(.medium))
+                                        }
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            } else {
+                                Button {
+                                    Task { await store.startTailscaleInteractiveLogin(forceNewLink: false) }
+                                } label: {
+                                    Label("申请并打开 Tailscale 网页授权登录", systemImage: "safari.fill")
+                                        .fontWeight(.semibold)
+                                }
+
+                                if store.tailscaleSettings.dialerProxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    let defaultProxy = store.primaryVisibleGroup?.name ?? candidateDialerGroups.first ?? "Proxy"
+                                    Button {
+                                        Task {
+                                            await store.applyTailscaleDialerProxy(defaultProxy)
+                                            await store.startTailscaleInteractiveLogin(forceNewLink: false)
+                                        }
+                                    } label: {
+                                        Label("通过「\(defaultProxy)」代理加速申请授权链接", systemImage: "bolt.horizontal.circle.fill")
+                                            .font(.footnote)
+                                    }
+                                }
                             }
                         } else {
                             Button(role: .destructive) {
@@ -258,8 +389,13 @@ struct TailscaleConfigView: View {
             }
         }
         .task {
-            if store.isConnected && store.tailscaleSettings.enabled {
-                await store.refreshTailscaleStatus()
+            while !Task.isCancelled {
+                if store.isConnected && store.tailscaleSettings.enabled {
+                    await store.refreshTailscaleStatus()
+                }
+                let isSettledRunning = (store.tailscaleStatus?.state == "running" && store.tailscaleStatus?.own != nil)
+                let intervalNs: UInt64 = isSettledRunning ? 4_000_000_000 : 1_200_000_000
+                try? await Task.sleep(nanoseconds: intervalNs)
             }
         }
     }
@@ -271,6 +407,30 @@ struct McpServerConfigView: View {
     @EnvironmentObject private var store: ConcordStore
     @State private var portText: String = ""
     @State private var showToolsSheet = false
+
+    private var candidateDialerGroups: [String] {
+        var names: [String] = []
+        if let pg = store.proxyGroups {
+            for name in pg.order where !names.contains(name) && name.uppercased() != "TAILSCALE" {
+                names.append(name)
+            }
+            for g in pg.groups where !names.contains(g.name) && g.name.uppercased() != "TAILSCALE" {
+                names.append(g.name)
+            }
+        }
+        if names.isEmpty {
+            names.append("Proxy")
+        }
+        return names
+    }
+
+    private var resolvedLoginURL: URL? {
+        if let raw = store.tailscaleStatus?.login.url ?? store.runtimeSnapshot?.tailscaleBrief?.loginURL,
+           !raw.isEmpty {
+            return URL(string: raw)
+        }
+        return nil
+    }
 
     var body: some View {
         Form {

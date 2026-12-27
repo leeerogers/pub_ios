@@ -11,7 +11,7 @@ enum StartSwitchStyle: String, Codable, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .collapsesWhenRunning: return "运行后收起为顶部胶囊"
+        case .collapsesWhenRunning: return "运行后收起为紧凑断开卡片"
         case .alwaysExpanded: return "始终展开滑动开关"
         case .alwaysCollapsed: return "始终收起为顶部胶囊"
         }

@@ -148,7 +148,7 @@ final class ConcordCoreSession {
         if needsHello {
             let helloParams: [String: Any] = [
                 "protocol": ["min": 1, "max": 1],
-                "client": ["name": "Concord-iOS", "version": "1.2.2"]
+                "client": ["name": "Concord-iOS", "version": "1.2.3"]
             ]
             _ = try await callRaw(method: "core.hello", paramsObject: helloParams)
         }

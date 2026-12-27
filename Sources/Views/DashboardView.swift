@@ -36,8 +36,12 @@ struct DashboardView: View {
         case .alwaysCollapsed:
             return false
         case .collapsesWhenRunning:
-            return !store.isConnected
+            return !store.isConnected && !store.isTransitioning
         }
+    }
+
+    private var shouldShowCompactRunningCard: Bool {
+        store.homeSettings.switchStyle == .collapsesWhenRunning && (store.isConnected || store.isTransitioning)
     }
 
     var body: some View {
@@ -46,6 +50,8 @@ struct DashboardView: View {
                 VStack(spacing: 14) {
                     if shouldShowExpandedSlider {
                         SlideToStartSwitchCard()
+                    } else if shouldShowCompactRunningCard {
+                        connectedControlCard
                     }
 
                     if !store.isConnected {
@@ -161,34 +167,104 @@ struct DashboardView: View {
             generator.impactOccurred()
             Task { await store.toggleTunnel() }
         } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 if store.isBusy || store.isTransitioning {
                     ProgressView()
                         .controlSize(.mini)
+                    Text(store.statusTitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                } else if store.isConnected {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.red)
+                    Text("\(ByteFormatter.formatUptime(store.runtimeSnapshot?.uptimeSeconds ?? 0)) · 断开")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.primary)
                 } else {
-                    Circle()
-                        .fill(statusColor)
-                        .frame(width: 7, height: 7)
+                    Image(systemName: "power")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(Color.accentColor)
+                    Text("启动")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
                 }
-                Text(store.isConnected
-                     ? ByteFormatter.formatUptime(store.runtimeSnapshot?.uptimeSeconds ?? 0)
-                     : store.statusTitle)
-                    .font(.caption.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(store.isConnected ? .primary : .secondary)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(
-                store.isConnected ? Color.green.opacity(0.15) : Color(.tertiarySystemFill),
+                store.isConnected ? Color.red.opacity(0.12) : Color(.tertiarySystemFill),
                 in: Capsule()
             )
             .overlay(
                 Capsule()
-                    .strokeBorder(store.isConnected ? Color.green.opacity(0.35) : Color.clear, lineWidth: 0.8)
+                    .strokeBorder(store.isConnected ? Color.red.opacity(0.32) : Color.clear, lineWidth: 0.8)
             )
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(store.isConnected ? "Concord 运行中，轻点停止" : "Concord 已停止，轻点启动")
+        .accessibilityLabel(store.isConnected ? "Concord 运行中，轻点断开连接" : "Concord 已停止，轻点启动")
+    }
+
+    /// Compact active status + prominent 1-tap Disconnect card shown at top of Home when running.
+    private var connectedControlCard: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill((store.isConnected ? Color.green : Color.orange).opacity(0.16))
+                    .frame(width: 42, height: 42)
+                if store.isBusy || store.isTransitioning {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: "bolt.shield.fill")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(.green)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(store.isConnected ? "VPN 已连接" : store.statusTitle)
+                        .font(.subheadline.weight(.bold))
+                    if store.isConnected {
+                        Text(ByteFormatter.formatUptime(store.runtimeSnapshot?.uptimeSeconds ?? 0))
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.green.opacity(0.15), in: Capsule())
+                            .foregroundStyle(.green)
+                    }
+                }
+                Text("\(store.activeProfile.name) · \(outboundTitle(store.networkOptions.routingMode))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                let generator = UIImpactFeedbackGenerator(style: .medium)
+                generator.impactOccurred()
+                store.stopTunnel()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "stop.circle.fill")
+                        .font(.system(size: 14, weight: .bold))
+                    Text("断开连接")
+                        .font(.footnote.weight(.bold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 9)
+                .background(Color.red, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(store.vpnStatus == .disconnecting)
+            .accessibilityLabel("断开 VPN 连接")
+        }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     // MARK: - Stopped State Intro (`SGUStartStoppedContent`)
@@ -939,6 +1015,22 @@ struct SlideToStartSwitchCard: View {
                         .lineLimit(1)
                 }
                 Spacer()
+
+                if store.isConnected {
+                    Button {
+                        let gen = UIImpactFeedbackGenerator(style: .medium)
+                        gen.impactOccurred()
+                        store.stopTunnel()
+                    } label: {
+                        Text("断开")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.red)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.red.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
 
             GeometryReader { geo in
