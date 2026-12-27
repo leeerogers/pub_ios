@@ -147,7 +147,7 @@ final class ConcordCoreSession {
         if needsHello {
             let helloParams: [String: Any] = [
                 "protocol": ["min": 1, "max": 1],
-                "client": ["name": "Concord-iOS", "version": "1.2.0"]
+                "client": ["name": "Concord-iOS", "version": "1.2.1"]
             ]
             _ = try await callRaw(method: "core.hello", paramsObject: helloParams)
         }
@@ -368,14 +368,26 @@ final class ConcordCoreSession {
     }
 
     func validateProfileText(homeURL: URL, yamlText: String) async throws -> [ConcordValidateIssue] {
-        let tempURL = homeURL.appendingPathComponent("validate-staging.yaml")
+        try FileManager.default.createDirectory(at: homeURL, withIntermediateDirectories: true)
+        let tempURL = homeURL.appendingPathComponent("validate-staging-\(UUID().uuidString).yaml")
         try Data(yamlText.utf8).write(to: tempURL, options: .atomic)
         defer { try? FileManager.default.removeItem(at: tempURL) }
         let res: ConcordConfigValidateResult = try await call(
             method: "config.validate",
-            paramsObject: ["profile": ["path": "validate-staging.yaml"]]
+            paramsObject: ["profile": ["path": tempURL.path]]
         )
         return res.issues
+    }
+
+    func convertSubscriptionText(homeURL: URL, rawText: String) async throws -> Data {
+        try FileManager.default.createDirectory(at: homeURL, withIntermediateDirectories: true)
+        let tempURL = homeURL.appendingPathComponent("convert-staging-\(UUID().uuidString).txt")
+        try Data(rawText.utf8).write(to: tempURL, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        return try await callRaw(
+            method: "convert.subscription",
+            paramsObject: ["profile": ["path": tempURL.path]]
+        )
     }
 
     // MARK: - Incoming Dispatch

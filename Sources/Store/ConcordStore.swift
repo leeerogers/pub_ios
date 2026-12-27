@@ -1172,9 +1172,9 @@ final class ConcordStore: ObservableObject {
 
         if !text.contains("proxies:") && !text.contains("proxy-providers:") && !text.contains("rules:") {
             try? await ConcordCoreSession.shared.ensureInitialized(homeURL: localCoreHomeURL, workerThreads: 1)
-            if let convertedRaw = try? await ConcordCoreSession.shared.callRaw(
-                method: "convert.subscription",
-                paramsObject: ["content": text]
+            if let convertedRaw = try? await ConcordCoreSession.shared.convertSubscriptionText(
+                homeURL: localCoreHomeURL,
+                rawText: text
             ),
                let obj = try? JSONSerialization.jsonObject(with: convertedRaw) as? [String: Any],
                let proxiesObj = obj["proxies"] as? [[String: Any]],

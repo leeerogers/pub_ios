@@ -209,7 +209,7 @@ final class TunnelMcpServer {
             let healthObj: [String: Any] = [
                 "ok": true,
                 "server": "concord-ios-mcp",
-                "version": "1.2.0",
+                "version": "1.2.1",
                 "uptimeSeconds": snap.uptimeSeconds,
                 "memoryFootprintMB": snap.memoryFootprintMB,
                 "toolsCount": Self.toolDefinitions.count
@@ -232,7 +232,7 @@ final class TunnelMcpServer {
                 let info: [String: Any] = [
                     "name": "concord",
                     "title": "Concord iOS",
-                    "version": "1.2.0",
+                    "version": "1.2.1",
                     "protocol": "mcp-streamable-http",
                     "tools": Self.toolDefinitions.count
                 ]
@@ -358,7 +358,7 @@ final class TunnelMcpServer {
                 "serverInfo": [
                     "name": "concord",
                     "title": "Concord iOS",
-                    "version": "1.2.0"
+                    "version": "1.2.1"
                 ],
                 "instructions": "Concord iOS PacketTunnel MCP server controlling Rust userspace TUN routing, Clash/Mihomo policy groups, MITM decrypted HTTP captures, HAR exports, Surge modules, internal DNS, diagnostics, and Tailscale mesh."
             ])
@@ -799,7 +799,7 @@ final class TunnelMcpServer {
                 let har: [String: Any] = [
                     "log": [
                         "version": "1.2",
-                        "creator": ["name": "Concord iOS MCP", "version": "1.2.0"],
+                        "creator": ["name": "Concord iOS MCP", "version": "1.2.1"],
                         "entries": entries
                     ]
                 ]
