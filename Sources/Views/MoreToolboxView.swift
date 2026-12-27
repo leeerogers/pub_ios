@@ -135,7 +135,7 @@ struct MoreToolboxView: View {
                 }
 
                 Section("关于") {
-                    LabeledContent("客户端版本", value: "v1.2.1")
+                    LabeledContent("客户端版本", value: "v1.2.2")
                     LabeledContent("内核与组网引擎", value: "Concord Rust + Tsnet (arm64)")
                     if store.isConnected, let snap = store.runtimeSnapshot {
                         LabeledContent("扩展 PID 与内存", value: String(format: "PID %d · %.2f MB", snap.pid, snap.memoryFootprintMB))

@@ -13,7 +13,13 @@ enum ProfileComposer {
         "external-ui-name",
         "external-controller-tls",
         "external-controller-unix",
-        "external-controller-pipe"
+        "external-controller-pipe",
+        "redir-port",
+        "tproxy-port",
+        "routing-mark",
+        "interface-name",
+        "ebpf",
+        "auto-redir"
     ]
 
     static func compose(
@@ -28,6 +34,7 @@ enum ProfileComposer {
         var keysToRemove = hostOwnedTopKeys
         keysToRemove.insert("mode")
         keysToRemove.insert("ipv6")
+        keysToRemove.insert("allow-lan")
         if mitm.overrideProfileMitm {
             keysToRemove.insert("mitm")
         }
@@ -35,10 +42,18 @@ enum ProfileComposer {
             keysToRemove.insert("mesh")
         }
 
+        let hasCustomGeoxURL = containsTopLevelKey("geox-url", in: baseYAML)
         let cleanedBody = stripTopLevelKeys(from: baseYAML, keysToRemove: keysToRemove)
         var out = ""
         out.append("mode: \(jsonQuoted(routingMode))\n")
         out.append("ipv6: \(enableIPv6 ? "true" : "false")\n")
+        out.append("allow-lan: false\n")
+        if !hasCustomGeoxURL {
+            out.append("geox-url:\n")
+            out.append("  mmdb: \"https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip-lite.metadb\"\n")
+            out.append("  asn: \"https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/GeoLite2-ASN.mmdb\"\n")
+            out.append("  geosite: \"https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat\"\n")
+        }
         if !cleanedBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             out.append(cleanedBody)
             if !out.hasSuffix("\n") {
@@ -76,6 +91,19 @@ enum ProfileComposer {
             set.insert(Int(mcp.port))
         }
         return set.sorted()
+    }
+
+    static func containsTopLevelKey(_ targetKey: String, in yaml: String) -> Bool {
+        let normalized = yaml.replacingOccurrences(of: "\r\n", with: "\n")
+        for line in normalized.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            if let first = line.first, first == " " || first == "\t" { continue }
+            if extractTopLevelKey(from: line) == targetKey {
+                return true
+            }
+        }
+        return false
     }
 
     static func stripTopLevelKeys(from yaml: String, keysToRemove: Set<String>) -> String {

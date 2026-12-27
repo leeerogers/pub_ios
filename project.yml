@@ -25,6 +25,7 @@ targets:
       - path: Sources
       - path: Shared
       - path: Resources
+        buildPhase: resources
     dependencies:
       - target: PacketTunnel
       - framework: Frameworks/ConcordCore.xcframework
@@ -45,7 +46,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID)
         PRODUCT_NAME: Concord
-        MARKETING_VERSION: "1.2.1"
+        MARKETING_VERSION: "1.2.2"
         CURRENT_PROJECT_VERSION: "1"
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "Apple Distribution"
@@ -91,7 +92,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID).tunnel
         PRODUCT_NAME: PacketTunnel
-        MARKETING_VERSION: "1.2.1"
+        MARKETING_VERSION: "1.2.2"
         CURRENT_PROJECT_VERSION: "1"
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "Apple Distribution"

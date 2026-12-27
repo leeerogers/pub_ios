@@ -114,6 +114,7 @@ final class ConcordCoreSession {
     ) async throws {
         Self.configureTailscaleEnvironmentOnce()
         try FileManager.default.createDirectory(at: homeURL, withIntermediateDirectories: true)
+        Self.seedBundledGeoDatabaseIfNeeded(toHome: homeURL)
 
         var options = ConcordIosOptions(
             worker_threads: workerThreads,
@@ -147,7 +148,7 @@ final class ConcordCoreSession {
         if needsHello {
             let helloParams: [String: Any] = [
                 "protocol": ["min": 1, "max": 1],
-                "client": ["name": "Concord-iOS", "version": "1.2.1"]
+                "client": ["name": "Concord-iOS", "version": "1.2.2"]
             ]
             _ = try await callRaw(method: "core.hello", paramsObject: helloParams)
         }
@@ -160,6 +161,42 @@ final class ConcordCoreSession {
             lock.lock()
             initializedHome = targetHome
             lock.unlock()
+        }
+    }
+
+    /// Copies the bundled compact `geoip.metadb` (~409 KB, `Meta-geoip0`) into `homeURL` on first boot
+    /// when no MMDB file exists yet, so `GEOIP` rules compile offline in <1 ms without hitting blocked
+    /// remote URLs or inflating the 50 MB PacketTunnel memory ceiling with a multi-megabyte download.
+    static func seedBundledGeoDatabaseIfNeeded(toHome homeURL: URL) {
+        let fm = FileManager.default
+        let recognizedNames = ["Country.mmdb", "country.mmdb", "geoip.db", "geoip.metadb", "GEOIP.metadb"]
+        for name in recognizedNames {
+            let candidate = homeURL.appendingPathComponent(name)
+            if let attrs = try? fm.attributesOfItem(atPath: candidate.path),
+               let size = attrs[.size] as? NSNumber,
+               size.int64Value > 1024 {
+                return
+            }
+        }
+
+        let bundleURL = Bundle.main.bundleURL
+        let bundledCandidates: [URL] = [
+            // From PacketTunnel.appex (`Concord.app/PlugIns/PacketTunnel.appex` -> `Concord.app/geoip.metadb`)
+            bundleURL
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("geoip.metadb"),
+            // From main app (`Concord.app/geoip.metadb`)
+            bundleURL
+                .appendingPathComponent("geoip.metadb")
+        ]
+
+        for sourceURL in bundledCandidates where fm.fileExists(atPath: sourceURL.path) {
+            let destURL = homeURL.appendingPathComponent("geoip.metadb")
+            try? fm.removeItem(at: destURL)
+            if (try? fm.copyItem(at: sourceURL, to: destURL)) != nil {
+                break
+            }
         }
     }
 
@@ -364,7 +401,7 @@ final class ConcordCoreSession {
                 "whole": whole
             ]
         ]
-        return try await call(method: "config.apply", paramsObject: params, timeoutSeconds: 30)
+        return try await call(method: "config.apply", paramsObject: params, timeoutSeconds: 45)
     }
 
     func validateProfileText(homeURL: URL, yamlText: String) async throws -> [ConcordValidateIssue] {

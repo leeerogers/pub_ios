@@ -76,10 +76,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let physicalResolvers = Self.readSystemDNSResolvers()
 
         guard let launchConfig = loadLaunchConfiguration(options: options) else {
+            let msg = "未找到有效的 Concord 隧道配置，请先在主应用中启用配置"
+            _ = SharedKeychain.saveLastTunnelError("[阶段: 读取启动配置] \(msg)")
             let err = NSError(
                 domain: "app.concord.ios.tunnel",
                 code: 1001,
-                userInfo: [NSLocalizedDescriptionKey: "未找到有效的 Concord 隧道配置，请先在主应用中启用配置"]
+                userInfo: [NSLocalizedDescriptionKey: msg]
             )
             completionHandler(err)
             return
@@ -89,6 +91,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         setTunnelNetworkSettings(netSettings) { [weak self] setError in
             guard let self else { return }
             if let setError {
+                _ = SharedKeychain.saveLastTunnelError("[阶段: 配置虚拟网卡路由] \(setError.localizedDescription)")
                 completionHandler(setError)
                 return
             }
@@ -102,9 +105,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     self.mcpServer.apply(settings: launchConfig.mcpSettings)
                     self.installMemoryPressureObserver()
                     self.installNetworkPathObserver()
+                    SharedKeychain.clearLastTunnelError()
                     completionHandler(nil)
                 } catch {
                     self.recordError(error.localizedDescription)
+                    _ = SharedKeychain.saveLastTunnelError(error.localizedDescription)
                     completionHandler(error)
                 }
             }
@@ -142,80 +147,95 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         launchConfig: TunnelIPC.LaunchConfiguration,
         physicalResolvers: [String]
     ) async throws {
-        let homeURL = homeDirectoryURL
-        try FileManager.default.createDirectory(at: homeURL, withIntermediateDirectories: true)
-        _ = SharedKeychain.restoreMitmCAFromKeychain(toHome: homeURL)
+        var stage = "初始化运行目录"
+        do {
+            let homeURL = homeDirectoryURL
+            try FileManager.default.createDirectory(at: homeURL, withIntermediateDirectories: true)
+            _ = SharedKeychain.restoreMitmCAFromKeychain(toHome: homeURL)
 
-        try await ConcordCoreSession.shared.ensureInitialized(homeURL: homeURL)
+            stage = "启动 Concord 内核"
+            try await ConcordCoreSession.shared.ensureInitialized(homeURL: homeURL)
 
-        if let certResp: ConcordMitmCertificateResponse = try? await ConcordCoreSession.shared.call(method: "mitm.certificate") {
-            if certResp.certificate == nil {
-                let _: ConcordMitmCertificateResponse? = try? await ConcordCoreSession.shared.call(method: "mitm.generateCertificate")
+            if let certResp: ConcordMitmCertificateResponse = try? await ConcordCoreSession.shared.call(method: "mitm.certificate") {
+                if certResp.certificate == nil {
+                    let _: ConcordMitmCertificateResponse? = try? await ConcordCoreSession.shared.call(method: "mitm.generateCertificate")
+                }
+                _ = SharedKeychain.exportMitmCAToKeychain(fromHome: homeURL)
             }
-            _ = SharedKeychain.exportMitmCAToKeychain(fromHome: homeURL)
-        }
 
-        if !physicalResolvers.isEmpty {
-            try? await ConcordCoreSession.shared.callVoid(
-                method: "network.update",
-                paramsObject: [
-                    "dnsServers": physicalResolvers,
-                    "interfaceChanged": false
-                ]
+            if !physicalResolvers.isEmpty {
+                try? await ConcordCoreSession.shared.callVoid(
+                    method: "network.update",
+                    paramsObject: [
+                        "dnsServers": physicalResolvers,
+                        "interfaceChanged": false
+                    ]
+                )
+            }
+
+            stage = "应用分流配置"
+            let applyResult = try await ConcordCoreSession.shared.applyWholeProfile(
+                homeURL: homeURL,
+                yamlText: launchConfig.composedYAML,
+                selections: launchConfig.selections,
+                mitmCapture: launchConfig.mitmCapture,
+                mitmTrustedCaFingerprint: launchConfig.caFingerprint,
+                testURL: launchConfig.networkOptions.delayTestURL,
+                delayTestTimeoutMs: launchConfig.networkOptions.delayTestTimeoutMs,
+                tailscaleInboundTCPPorts: launchConfig.tailscaleInboundTCPPorts
             )
-        }
 
-        let applyResult = try await ConcordCoreSession.shared.applyWholeProfile(
-            homeURL: homeURL,
-            yamlText: launchConfig.composedYAML,
-            selections: launchConfig.selections,
-            mitmCapture: launchConfig.mitmCapture,
-            mitmTrustedCaFingerprint: launchConfig.caFingerprint,
-            testURL: launchConfig.networkOptions.delayTestURL,
-            delayTestTimeoutMs: launchConfig.networkOptions.delayTestTimeoutMs,
-            tailscaleInboundTCPPorts: launchConfig.tailscaleInboundTCPPorts
-        )
+            stateLock.lock()
+            latestWarnings = applyResult.warnings
+            isTailscaleConfigured = launchConfig.tailscaleEnabled
+            stateLock.unlock()
 
-        stateLock.lock()
-        latestWarnings = applyResult.warnings
-        isTailscaleConfigured = launchConfig.tailscaleEnabled
-        stateLock.unlock()
+            stage = "启动监听服务"
+            try await ConcordCoreSession.shared.callVoid(method: "engine.start", paramsObject: [:])
 
-        try await ConcordCoreSession.shared.callVoid(method: "engine.start", paramsObject: [:])
+            stage = "定位系统 utun 描述符"
+            guard let utunFd = await locateUtunFileDescriptor() else {
+                throw NSError(
+                    domain: "app.concord.ios.tunnel",
+                    code: 1002,
+                    userInfo: [NSLocalizedDescriptionKey: "无法定位系统分配的 utun 文件描述符"]
+                )
+            }
 
-        guard let utunFd = locateUtunFileDescriptor() else {
+            stage = "接管 utun 描述符"
+            let handle = try ConcordCoreSession.shared.adoptDuplicatedTunDescriptor(utunFd)
+            var addresses = ["198.18.0.1/30"]
+            var dnsHijackServers = ["198.18.0.2"]
+            if launchConfig.networkOptions.enableIPv6 {
+                addresses.append("fdfe:dcba:9876::1/126")
+                dnsHijackServers.append("fdfe:dcba:9876::2")
+            }
+
+            stage = "启动协议栈 (tun.start)"
+            let tunStartParams: [String: Any] = [
+                "source": [
+                    "kind": "inherited",
+                    "handle": handle
+                ],
+                "mtu": launchConfig.networkOptions.mtu,
+                "address": addresses,
+                "dns": dnsHijackServers,
+                "congestionController": launchConfig.networkOptions.congestionController
+            ]
+            try await ConcordCoreSession.shared.callVoid(
+                method: "tun.start",
+                paramsObject: tunStartParams,
+                timeoutSeconds: 15
+            )
+
+            await startTelemetryStreams(watchTailscale: launchConfig.tailscaleEnabled)
+        } catch {
             throw NSError(
                 domain: "app.concord.ios.tunnel",
-                code: 1002,
-                userInfo: [NSLocalizedDescriptionKey: "无法定位系统分配的 utun 文件描述符"]
+                code: 1099,
+                userInfo: [NSLocalizedDescriptionKey: "[阶段: \(stage)] \(error.localizedDescription)"]
             )
         }
-
-        let handle = try ConcordCoreSession.shared.adoptDuplicatedTunDescriptor(utunFd)
-        var addresses = ["198.18.0.1/16"]
-        var dnsHijackServers = ["198.18.0.2"]
-        if launchConfig.networkOptions.enableIPv6 {
-            addresses.append("fdfe:dcba:9876::1/126")
-            dnsHijackServers.append("fdfe:dcba:9876::2")
-        }
-
-        let tunStartParams: [String: Any] = [
-            "source": [
-                "kind": "inherited",
-                "handle": handle
-            ],
-            "mtu": launchConfig.networkOptions.mtu,
-            "address": addresses,
-            "dns": dnsHijackServers,
-            "congestionController": launchConfig.networkOptions.congestionController
-        ]
-        try await ConcordCoreSession.shared.callVoid(
-            method: "tun.start",
-            paramsObject: tunStartParams,
-            timeoutSeconds: 15
-        )
-
-        await startTelemetryStreams(watchTailscale: launchConfig.tailscaleEnabled)
     }
 
     private func dispatchAppRequest(_ request: TunnelIPC.AppRequest) async -> TunnelIPC.AppResponse {
@@ -489,7 +509,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "198.51.100.1")
         settings.mtu = NSNumber(value: max(1280, min(9000, opts.mtu)))
 
-        let ipv4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.0.0"])
+        let ipv4 = NEIPv4Settings(addresses: ["198.18.0.1"], subnetMasks: ["255.255.255.252"])
         ipv4.includedRoutes = [NEIPv4Route.default()]
         ipv4.excludedRoutes = [
             NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0")
@@ -516,6 +536,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
            let decoded = try? TunnelIPC.decodeLaunchConfig(from: rawData) {
             return decoded
         }
+        if let keychainData = SharedKeychain.loadLaunchConfigData(),
+           let decoded = try? TunnelIPC.decodeLaunchConfig(from: keychainData) {
+            return decoded
+        }
         if let proto = protocolConfiguration as? NETunnelProviderProtocol,
            let rawData = proto.providerConfiguration?[TunnelIPC.providerConfigPayloadKey] as? Data,
            let decoded = try? TunnelIPC.decodeLaunchConfig(from: rawData) {
@@ -524,12 +548,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return nil
     }
 
-    private func locateUtunFileDescriptor() -> Int32? {
-        if let kvcFd = packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, kvcFd >= 0 {
-            return kvcFd
+    /// Scans open `AF_SYSTEM` kernel control sockets for `com.apple.net.utun_control` via C `ioctl(CTLIOCGINFO)`.
+    /// Never uses KVC on `packetFlow` (`socket.fileDescriptor`), which throws an uncaught Objective-C
+    /// `NSUnknownKeyException` (`SIGABRT`) on modern iOS releases.
+    private func locateUtunFileDescriptor() async -> Int32? {
+        for attempt in 0..<10 {
+            let found = concord_find_utun_fd()
+            if found >= 0 {
+                return found
+            }
+            if attempt < 9 {
+                try? await Task.sleep(nanoseconds: 30_000_000)
+            }
         }
-        let found = concord_find_utun_fd()
-        return found >= 0 ? found : nil
+        return nil
     }
 
     private func installMemoryPressureObserver() {

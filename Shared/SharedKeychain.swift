@@ -7,6 +7,8 @@ enum SharedKeychain {
     static let serviceName = "app.concord.ios.shared.storage"
     static let caCertAccount = "mitm.ca.crt"
     static let caKeyAccount = "mitm.ca.key"
+    static let launchConfigAccount = "tunnel.launch.config"
+    static let lastTunnelErrorAccount = "tunnel.last.startup.error"
 
     /// Dynamically discovers the primary keychain access group granted by the active code signature
     /// (which `Concord.entitlements` and `PacketTunnel.entitlements` both place first as `<TeamID>.<BundleID>.shared`).
@@ -77,6 +79,37 @@ enum SharedKeychain {
     static func delete(account: String) {
         let query = baseQuery(account: account)
         SecItemDelete(query as CFDictionary)
+    }
+
+    @discardableResult
+    static func saveLaunchConfigData(_ data: Data) -> Bool {
+        saveData(data, account: launchConfigAccount)
+    }
+
+    static func loadLaunchConfigData() -> Data? {
+        loadData(account: launchConfigAccount)
+    }
+
+    @discardableResult
+    static func saveLastTunnelError(_ message: String) -> Bool {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return saveData(Data(trimmed.utf8), account: lastTunnelErrorAccount)
+    }
+
+    static func consumeLastTunnelError() -> String? {
+        guard let data = loadData(account: lastTunnelErrorAccount),
+              let text = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else {
+            return nil
+        }
+        delete(account: lastTunnelErrorAccount)
+        return text
+    }
+
+    static func clearLastTunnelError() {
+        delete(account: lastTunnelErrorAccount)
     }
 
     @discardableResult

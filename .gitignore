@@ -11,9 +11,10 @@ DerivedData/
 *.dSYM.zip
 *.dSYM
 
-# Compiled Rust / XCFramework artifacts
+# Compiled Rust / XCFramework artifacts & CI-staged GeoIP database
 Frameworks/
 target/
+Resources/geoip.metadb
 
 # Signing secrets (never commit)
 *.p8

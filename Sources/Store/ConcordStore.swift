@@ -378,8 +378,10 @@ final class ConcordStore: ObservableObject {
         defer { isBusy = false }
 
         do {
+            SharedKeychain.clearLastTunnelError()
             let launchConfig = makeLaunchConfiguration()
             let encodedPayload = try TunnelIPC.encodeLaunchConfig(launchConfig)
+            _ = SharedKeychain.saveLaunchConfigData(encodedPayload)
 
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
             let manager = managers.first { mgr in
@@ -389,9 +391,16 @@ final class ConcordStore: ObservableObject {
             let proto = (manager.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
             proto.providerBundleIdentifier = Self.tunnelBundleIdentifier
             proto.serverAddress = "Concord (\(launchConfig.profileName))"
-            proto.providerConfiguration = [
-                TunnelIPC.providerConfigPayloadKey: encodedPayload
-            ]
+            if encodedPayload.count <= 48_000 {
+                proto.providerConfiguration = [
+                    TunnelIPC.providerConfigPayloadKey: encodedPayload
+                ]
+            } else {
+                proto.providerConfiguration = [
+                    "profileName": launchConfig.profileName,
+                    "storage": "keychain"
+                ]
+            }
 
             manager.protocolConfiguration = proto
             manager.localizedDescription = "Concord"
@@ -402,9 +411,13 @@ final class ConcordStore: ObservableObject {
             tunnelManager = manager
             handleVPNStatusChange(manager.connection.status)
 
-            try manager.connection.startVPNTunnel(options: [
-                TunnelIPC.providerConfigPayloadKey: encodedPayload as NSData
-            ])
+            if encodedPayload.count <= 48_000 {
+                try manager.connection.startVPNTunnel(options: [
+                    TunnelIPC.providerConfigPayloadKey: encodedPayload as NSData
+                ])
+            } else {
+                try manager.connection.startVPNTunnel(options: nil)
+            }
         } catch {
             errorMessage = "启动隧道失败：\(error.localizedDescription)"
         }
@@ -418,13 +431,22 @@ final class ConcordStore: ObservableObject {
         saveState()
         let launchConfig = makeLaunchConfiguration()
 
-        if let manager = tunnelManager,
-           let proto = manager.protocolConfiguration as? NETunnelProviderProtocol,
-           let encoded = try? TunnelIPC.encodeLaunchConfig(launchConfig) {
-            proto.serverAddress = "Concord (\(launchConfig.profileName))"
-            proto.providerConfiguration = [TunnelIPC.providerConfigPayloadKey: encoded]
-            manager.protocolConfiguration = proto
-            try? await manager.saveToPreferences()
+        if let encoded = try? TunnelIPC.encodeLaunchConfig(launchConfig) {
+            _ = SharedKeychain.saveLaunchConfigData(encoded)
+            if let manager = tunnelManager,
+               let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
+                proto.serverAddress = "Concord (\(launchConfig.profileName))"
+                if encoded.count <= 48_000 {
+                    proto.providerConfiguration = [TunnelIPC.providerConfigPayloadKey: encoded]
+                } else {
+                    proto.providerConfiguration = [
+                        "profileName": launchConfig.profileName,
+                        "storage": "keychain"
+                    ]
+                }
+                manager.protocolConfiguration = proto
+                try? await manager.saveToPreferences()
+            }
         }
 
         guard isConnected else { return }
@@ -485,6 +507,18 @@ final class ConcordStore: ObservableObject {
             upRateHistory = Array(repeating: 0, count: 48)
             peakDownRate = 0
             peakUpRate = 0
+
+            if let startupErr = SharedKeychain.consumeLastTunnelError() {
+                errorMessage = "隧道启动异常：\(startupErr)"
+            } else if oldStatus == .connecting || oldStatus == .disconnecting {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    guard let self, !self.isConnected else { return }
+                    if let delayedErr = SharedKeychain.consumeLastTunnelError() {
+                        self.errorMessage = "隧道启动异常：\(delayedErr)"
+                    }
+                }
+            }
         }
     }
 
