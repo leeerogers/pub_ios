@@ -5,26 +5,47 @@ import NetworkExtension
 import Security
 import UIKit
 
+/// Matches Surge 6.11's 5-tab `SGUTabBarController`:
+/// 首页 (StartV6) · 配置 (Configure) · 策略 (Policy) · 工具 (Utilities) · 更多 (More)
 enum ConcordTab: Int, Hashable {
     case home = 0
-    case policy = 1
-    case requests = 2
-    case more = 3
+    case configure = 1
+    case policy = 2
+    case utilities = 3
+    case more = 4
 }
 
-enum RequestsSubTab: String, CaseIterable {
-    case connections = "活跃连接"
-    case captures = "HTTP 抓包"
-    case logs = "内核日志"
+enum UtilitiesRoute: Hashable {
+    case requests
+    case connections
+    case memoryStats
+    case logs
+    case diagnostics
+    case dnsLookup
+    case rules
+    case providers
 }
 
-enum MoreRoute: Hashable {
+enum ConfigureRoute: Hashable {
     case profiles
     case modules
     case mitm
     case tailscale
     case mcp
     case networkStack
+    case dnsLookup
+    case rules
+}
+
+enum MoreRoute: Hashable {
+    case profiles
+    case warnings
+    case modules
+    case mitm
+    case tailscale
+    case mcp
+    case networkStack
+    case customizeHome
 }
 
 @MainActor
@@ -32,7 +53,8 @@ final class ConcordStore: ObservableObject {
     // MARK: - Navigation State
 
     @Published var selectedTab: ConcordTab = .home
-    @Published var requestsSubTab: RequestsSubTab = .connections
+    @Published var configureNavigationPath: [ConfigureRoute] = []
+    @Published var utilitiesNavigationPath: [UtilitiesRoute] = []
     @Published var moreNavigationPath: [MoreRoute] = []
 
     // MARK: - Published Runtime State
@@ -41,11 +63,13 @@ final class ConcordStore: ObservableObject {
     @Published var isBusy: Bool = false
     @Published var bannerMessage: String?
     @Published var errorMessage: String?
+    @Published var isRequestsFrozen: Bool = false
 
     @Published var profiles: [ConcordProfileItem] = []
     @Published var activeProfileId: UUID?
     @Published var proxySelections: [String: String] = [:]
     @Published var networkOptions = TunnelNetworkOptions()
+    @Published var homeSettings = HomeAppearanceSettings()
 
     @Published var mitmSettings = ManagedMitmSettings()
     @Published var modules: [InstalledSurgeModule] = []
@@ -62,12 +86,19 @@ final class ConcordStore: ObservableObject {
     @Published var proxyGroups: ConcordProxyGroups?
     @Published var nodeDelays: [String: Int] = [:]
     @Published var testingGroupNames: Set<String> = []
+    @Published var isTestingAllGroups: Bool = false
     @Published var providers: [ConcordProviderInfo] = []
-    @Published var outboundIpProbe: ConcordOutboundIpResult?
+    @Published var outboundIpProbe: ConcordOutboundIpSummary?
+    @Published var effectiveRules: [ConcordRuleEntry] = []
+    @Published var coreStatsBreakdown: ConcordCoreStatsBreakdown?
+    @Published var diagnosticSteps: [DiagnosticStepResult] = []
+    @Published var isRunningDiagnostics: Bool = false
 
     @Published var runtimeSnapshot: TunnelIPC.RuntimeSnapshot?
-    @Published var downRateHistory: [Int64] = Array(repeating: 0, count: 36)
-    @Published var upRateHistory: [Int64] = Array(repeating: 0, count: 36)
+    @Published var downRateHistory: [Int64] = Array(repeating: 0, count: 48)
+    @Published var upRateHistory: [Int64] = Array(repeating: 0, count: 48)
+    @Published var peakDownRate: Int64 = 0
+    @Published var peakUpRate: Int64 = 0
 
     static var tunnelBundleIdentifier: String {
         let base = Bundle.main.bundleIdentifier ?? "app.concord.ios"
@@ -109,7 +140,7 @@ final class ConcordStore: ObservableObject {
 
     var statusTitle: String {
         switch vpnStatus {
-        case .invalid: return "未初始化"
+        case .invalid: return "未设置"
         case .disconnected: return "已停止"
         case .connecting: return "启动中…"
         case .connected: return "运行中"
@@ -117,6 +148,17 @@ final class ConcordStore: ObservableObject {
         case .disconnecting: return "停止中…"
         @unknown default: return "未知"
         }
+    }
+
+    var primaryVisibleGroup: ConcordGroupInfo? {
+        guard let pg = proxyGroups else { return nil }
+        let byName = Dictionary(uniqueKeysWithValues: pg.groups.map { ($0.name, $0) })
+        for name in pg.order {
+            if let g = byName[name], !g.hidden {
+                return g
+            }
+        }
+        return pg.groups.first(where: { !$0.hidden }) ?? pg.groups.first
     }
 
     init() {
@@ -147,6 +189,18 @@ final class ConcordStore: ObservableObject {
         pollingTask?.cancel()
     }
 
+    // MARK: - Cross-Tab Deep Navigation
+
+    func navigateToConfigure(_ route: ConfigureRoute) {
+        selectedTab = .configure
+        configureNavigationPath = [route]
+    }
+
+    func navigateToUtilities(_ route: UtilitiesRoute) {
+        selectedTab = .utilities
+        utilitiesNavigationPath = [route]
+    }
+
     func navigateToMore(_ route: MoreRoute) {
         selectedTab = .more
         moreNavigationPath = [route]
@@ -163,6 +217,7 @@ final class ConcordStore: ObservableObject {
         var modules: [InstalledSurgeModule]
         var tailscaleSettings: ManagedTailscaleSettings?
         var mcpSettings: ManagedMcpSettings?
+        var homeSettings: HomeAppearanceSettings?
     }
 
     private var stateFileURL: URL {
@@ -184,6 +239,9 @@ final class ConcordStore: ObservableObject {
             if let mcp = decoded.mcpSettings {
                 mcpSettings = mcp
             }
+            if let hs = decoded.homeSettings {
+                homeSettings = hs
+            }
         } else {
             profiles = [.builtInDefault]
             activeProfileId = profiles.first?.id
@@ -199,11 +257,27 @@ final class ConcordStore: ObservableObject {
             mitmSettings: mitmSettings,
             modules: modules,
             tailscaleSettings: tailscaleSettings,
-            mcpSettings: mcpSettings
+            mcpSettings: mcpSettings,
+            homeSettings: homeSettings
         )
         if let data = try? JSONEncoder().encode(bundle) {
             try? data.write(to: stateFileURL, options: .atomic)
         }
+    }
+
+    func toggleDashboardCard(_ kind: DashboardCardKind, visible: Bool) {
+        if visible {
+            homeSettings.hiddenCards.removeAll { $0 == kind }
+        } else if !homeSettings.hiddenCards.contains(kind) {
+            homeSettings.hiddenCards.append(kind)
+        }
+        saveState()
+    }
+
+    func restoreDefaultDashboardCards() {
+        homeSettings.hiddenCards = []
+        homeSettings.switchStyle = .collapsesWhenRunning
+        saveState()
     }
 
     // MARK: - Local Inspector Core & MITM CA Lifecycle
@@ -245,7 +319,7 @@ final class ConcordStore: ObservableObject {
                     await hotReloadTunnelIfConnected()
                 }
                 if !silent {
-                    showBanner("已生成新的 MITM CA 根证书，请重新安装并信任描述文件")
+                    showBanner("已生成新的 MitM CA 根证书，请重新安装并信任描述文件")
                 }
             }
         } catch {
@@ -260,7 +334,7 @@ final class ConcordStore: ObservableObject {
             await generateOrRotateMitmCA(silent: true)
         }
         guard let cert = caCertificate else {
-            errorMessage = "当前尚无可用的 MITM CA 根证书"
+            errorMessage = "当前尚无可用的 MitM CA 根证书"
             return
         }
         do {
@@ -406,8 +480,11 @@ final class ConcordStore: ObservableObject {
             pollingTask = nil
             runtimeSnapshot = nil
             tailscaleStatus = nil
-            downRateHistory = Array(repeating: 0, count: 36)
-            upRateHistory = Array(repeating: 0, count: 36)
+            coreStatsBreakdown = nil
+            downRateHistory = Array(repeating: 0, count: 48)
+            upRateHistory = Array(repeating: 0, count: 48)
+            peakDownRate = 0
+            peakUpRate = 0
         }
     }
 
@@ -416,7 +493,7 @@ final class ConcordStore: ObservableObject {
         pollingTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                if self.isConnected {
+                if self.isConnected && !self.isRequestsFrozen {
                     await self.pollRuntimeSnapshot()
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -512,7 +589,7 @@ final class ConcordStore: ObservableObject {
         }
     }
 
-    // MARK: - MCP Configuration Helpers
+    // MARK: - Surge 6.11 AI Integration & MCP Exporters
 
     func generateRandomMcpApiKey() {
         var bytes = [UInt8](repeating: 0, count: 24)
@@ -539,21 +616,47 @@ final class ConcordStore: ObservableObject {
         return "127.0.0.1"
     }
 
+    var mcpEndpointURLString: String {
+        "http://\(preferredMcpReachableHost):\(mcpSettings.port)/v1/mcp"
+    }
+
+    /// Matches Surge 6.11's "Claude Code Command" one-click exporter.
+    func buildClaudeCodeMcpCommand() -> String {
+        let trimmedKey = mcpSettings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedKey.isEmpty {
+            return "claude mcp add --transport http concord \(mcpEndpointURLString)"
+        }
+        return "claude mcp add --transport http concord \(mcpEndpointURLString) --header \"Authorization: Bearer \(trimmedKey)\""
+    }
+
+    /// Matches Surge 6.11's "Codex Configuration" TOML one-click exporter.
+    func buildCodexMcpToml() -> String {
+        let trimmedKey = mcpSettings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        var lines = [
+            "[mcp_servers.concord]",
+            "url = \"\(mcpEndpointURLString)\""
+        ]
+        if !trimmedKey.isEmpty {
+            lines.append("http_headers = { \"Authorization\" = \"Bearer \(trimmedKey)\" }")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     func buildMcpClientConfigJSON() -> String {
-        let url = "http://\(preferredMcpReachableHost):\(mcpSettings.port)/v1/mcp"
         var serverEntry: [String: Any] = [
             "type": "http",
-            "url": url
+            "url": mcpEndpointURLString
         ]
         let trimmedKey = mcpSettings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedKey.isEmpty {
             serverEntry["headers"] = [
-                "Authorization": "Bearer \(trimmedKey)"
+                "Authorization": "Bearer \(trimmedKey)",
+                "X-Key": trimmedKey
             ]
         }
         let root: [String: Any] = [
             "mcpServers": [
-                "concord-ios": serverEntry
+                "concord": serverEntry
             ]
         ]
         if let data = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]),
@@ -593,7 +696,7 @@ final class ConcordStore: ObservableObject {
         return nil
     }
 
-    // MARK: - Network Diagnostics Utilities
+    // MARK: - Surge 6 Utilities: DNS Query, Rules, Core Stats, Outbound IP & Diagnostics
 
     func flushDNSCache() async {
         guard isConnected else { return }
@@ -606,21 +709,314 @@ final class ConcordStore: ObservableObject {
         }
     }
 
+    func queryDNS(domain: String, qtype: String) async throws -> ConcordDnsQueryResult {
+        let clean = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try await callTunnelDecoded(
+            method: "dns.query",
+            params: [
+                "name": clean,
+                "qtype": qtype.uppercased()
+            ]
+        )
+    }
+
+    func refreshEffectiveRules() async {
+        guard isConnected else {
+            effectiveRules = []
+            return
+        }
+        if let res: ConcordRuleList = try? await callTunnelDecoded(method: "rule.list") {
+            effectiveRules = res.rules
+        }
+    }
+
+    func refreshCoreStats() async {
+        guard isConnected else {
+            coreStatsBreakdown = nil
+            return
+        }
+        if let raw = try? await callTunnelRPC(method: "core.stats", params: ["view": "detail"]) {
+            coreStatsBreakdown = ConcordCoreStatsBreakdown.parse(from: raw)
+        }
+    }
+
     func releaseEngineMemory() async {
         guard isConnected else { return }
         _ = try? await callTunnelRPC(method: "core.releaseMemory")
         await pollRuntimeSnapshot()
+        await refreshCoreStats()
         showBanner("已执行无损内存页回收")
     }
 
-    func probeOutboundIP() async {
+    func probeOutboundIP(proxyName: String? = nil) async {
         guard isConnected else { return }
+        let targetProxy = (proxyName?.isEmpty == false ? proxyName! : nil)
+            ?? primaryVisibleGroup?.name
+            ?? "DIRECT"
         do {
-            let res: ConcordOutboundIpResult = try await callTunnelDecoded(method: "probe.outboundIp")
-            outboundIpProbe = res
+            let raw: ConcordOutboundIpRaw = try await callTunnelDecoded(
+                method: "probe.outboundIp",
+                params: [
+                    "proxy": targetProxy,
+                    "urls": [
+                        "https://api.ip.sb/geoip",
+                        "https://ipinfo.io/json",
+                        "https://1.1.1.1/cdn-cgi/trace"
+                    ],
+                    "timeout": 6000
+                ]
+            )
+            let summary = ConcordOutboundIpSummary.parse(from: raw)
+            outboundIpProbe = summary
+            if let err = summary.error {
+                errorMessage = "探测出口 IP 失败：\(err)"
+            } else if proxyName != nil {
+                showBanner("\(targetProxy) 出口: \(summary.ip) (\(summary.delayMs) ms)")
+            }
         } catch {
             errorMessage = "探测出口 IP 失败：\(error.localizedDescription)"
         }
+    }
+
+    func runNetworkDiagnostics() async {
+        guard isConnected else {
+            errorMessage = "请先启动 Concord 隧道后再运行网络诊断"
+            return
+        }
+        isRunningDiagnostics = true
+        defer { isRunningDiagnostics = false }
+
+        diagnosticSteps = [
+            DiagnosticStepResult(id: "mem", title: "PacketTunnel 协议栈与内存预算", detail: "正在检查…", latencyText: nil, state: .running),
+            DiagnosticStepResult(id: "dns", title: "Concord 内置加密 DNS 解析", detail: "正在查询 www.apple.com…", latencyText: nil, state: .running),
+            DiagnosticStepResult(id: "proxy", title: "主策略组出站连通性测速", detail: "正在测试…", latencyText: nil, state: .running),
+            DiagnosticStepResult(id: "ip", title: "代理公网出口 IP 与 ASN 探测", detail: "正在探测…", latencyText: nil, state: .running)
+        ]
+        if tailscaleSettings.enabled {
+            diagnosticSteps.append(
+                DiagnosticStepResult(id: "ts", title: "Tailscale 虚拟组网状态", detail: "正在读取 Mesh 状态…", latencyText: nil, state: .running)
+            )
+        }
+
+        // Step 1: Memory & TUN health
+        await pollRuntimeSnapshot()
+        if let snap = runtimeSnapshot {
+            let state: DiagnosticStepResult.State = snap.memoryFootprintMB < 38 ? .ok : .warning
+            updateDiagStep(
+                id: "mem",
+                detail: "物理内存 \(String(format: "%.2f", snap.memoryFootprintMB)) / 50.0 MB · 活跃连接 \(snap.openConnectionCount) · \(networkOptions.congestionController.uppercased())",
+                latencyText: ByteFormatter.formatUptime(snap.uptimeSeconds),
+                state: state
+            )
+        } else {
+            updateDiagStep(id: "mem", detail: "无法读取扩展运行快照", latencyText: nil, state: .failed)
+        }
+
+        // Step 2: Internal DNS benchmark
+        let dnsStart = Date()
+        do {
+            let dnsRes = try await queryDNS(domain: "www.apple.com", qtype: "A")
+            let elapsedMs = Int(Date().timeIntervalSince(dnsStart) * 1000)
+            let ips = dnsRes.answers.map(\.data).prefix(3).joined(separator: ", ")
+            if dnsRes.rcode == 0 && !dnsRes.answers.isEmpty {
+                updateDiagStep(id: "dns", detail: "解析成功：\(ips)", latencyText: "\(elapsedMs) ms", state: .ok)
+            } else {
+                updateDiagStep(id: "dns", detail: "RCODE \(dnsRes.rcode)，无应答记录", latencyText: "\(elapsedMs) ms", state: .warning)
+            }
+        } catch {
+            updateDiagStep(id: "dns", detail: error.localizedDescription, latencyText: nil, state: .failed)
+        }
+
+        // Step 3: Active policy latency
+        let targetProxy = primaryVisibleGroup?.now ?? primaryVisibleGroup?.name ?? "DIRECT"
+        if let delayRes: ConcordDelayResult = try? await callTunnelDecoded(
+            method: "delay.test",
+            params: [
+                "proxy": targetProxy,
+                "url": networkOptions.delayTestURL,
+                "timeout": networkOptions.delayTestTimeoutMs
+            ]
+        ), delayRes.value > 0 {
+            nodeDelays[targetProxy] = delayRes.value
+            updateDiagStep(
+                id: "proxy",
+                detail: "策略「\(targetProxy)」HTTP 204 连通正常",
+                latencyText: "\(delayRes.value) ms",
+                state: delayRes.value < 450 ? .ok : .warning
+            )
+        } else {
+            updateDiagStep(id: "proxy", detail: "策略「\(targetProxy)」探测超时或不可达", latencyText: "超时", state: .failed)
+        }
+
+        // Step 4: Outbound IP probe
+        await probeOutboundIP(proxyName: targetProxy)
+        if let ip = outboundIpProbe, ip.error == nil {
+            let meta = [ip.country, ip.org].compactMap { $0 }.joined(separator: " · ")
+            updateDiagStep(
+                id: "ip",
+                detail: meta.isEmpty ? "出口 IP: \(ip.ip)" : "\(ip.ip) (\(meta))",
+                latencyText: "\(ip.delayMs) ms",
+                state: .ok
+            )
+        } else {
+            updateDiagStep(id: "ip", detail: outboundIpProbe?.error ?? "未能获取公网出口 IP", latencyText: nil, state: .warning)
+        }
+
+        // Step 5: Tailscale Mesh
+        if tailscaleSettings.enabled {
+            await refreshTailscaleStatus()
+            if let ts = tailscaleStatus {
+                let ipText = ts.own?.primaryIPv4 ?? "无 IPv4"
+                let peersOnline = ts.peers.filter(\.online).count
+                updateDiagStep(
+                    id: "ts",
+                    detail: "状态 \(ts.state.uppercased()) · 本机 \(ipText) · 在线设备 \(peersOnline)/\(ts.peers.count)",
+                    latencyText: ts.state == "running" ? "ONLINE" : ts.state,
+                    state: ts.state == "running" ? .ok : .warning
+                )
+            } else {
+                updateDiagStep(id: "ts", detail: "无法读取 Tailscale 状态", latencyText: nil, state: .failed)
+            }
+        }
+    }
+
+    private func updateDiagStep(id: String, detail: String, latencyText: String?, state: DiagnosticStepResult.State) {
+        if let idx = diagnosticSteps.firstIndex(where: { $0.id == id }) {
+            diagnosticSteps[idx].detail = detail
+            diagnosticSteps[idx].latencyText = latencyText
+            diagnosticSteps[idx].state = state
+        }
+    }
+
+    // MARK: - Surge 6 cURL & HAR 1.2 Exporters
+
+    static func buildCurlCommand(
+        summary: ConcordMitmExchangeSummary,
+        detail: ConcordMitmExchangeDetail?,
+        requestBody: ConcordMitmBody?
+    ) -> String {
+        func shellQuote(_ s: String) -> String {
+            "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+
+        var parts = ["curl"]
+        let method = (detail?.method ?? summary.method).uppercased()
+        if method != "GET" {
+            parts.append("-X \(method)")
+        }
+        parts.append("--compressed")
+
+        if let headers = detail?.requestHeader {
+            for key in headers.keys.sorted() {
+                let lower = key.lowercased()
+                if lower == "content-length" || lower == "host" { continue }
+                for val in headers[key] ?? [] {
+                    parts.append("-H \(shellQuote("\(key): \(val)"))")
+                }
+            }
+        }
+
+        if let bodyData = requestBody?.decodedData, !bodyData.isEmpty,
+           let bodyStr = String(data: bodyData, encoding: .utf8) {
+            parts.append("--data-raw \(shellQuote(bodyStr))")
+        }
+
+        parts.append(shellQuote(detail?.url ?? summary.url))
+        return parts.joined(separator: " \\\n  ")
+    }
+
+    func exportCapturesHARFileURL() async throws -> URL {
+        guard isConnected else {
+            throw NSError(domain: "ConcordHAR", code: 1, userInfo: [NSLocalizedDescriptionKey: "隧道未运行"])
+        }
+        await refreshMitmCaptures()
+        let exchanges = mitmCaptureAnswer?.exchanges ?? []
+        var entries: [[String: Any]] = []
+
+        for ex in exchanges.prefix(40) {
+            let (detail, reqBody, respBody) = await fetchMitmExchangeDetail(id: ex.id)
+            var reqHeaders: [[String: String]] = []
+            if let hdrs = detail?.requestHeader {
+                for (k, vals) in hdrs {
+                    for v in vals { reqHeaders.append(["name": k, "value": v]) }
+                }
+            }
+            var respHeaders: [[String: String]] = []
+            if let hdrs = detail?.responseHeader {
+                for (k, vals) in hdrs {
+                    for v in vals { respHeaders.append(["name": k, "value": v]) }
+                }
+            }
+
+            var requestObj: [String: Any] = [
+                "method": ex.method,
+                "url": ex.url,
+                "httpVersion": detail?.proto ?? "HTTP/1.1",
+                "cookies": [[String: Any]](),
+                "headers": reqHeaders,
+                "queryString": [[String: Any]](),
+                "headersSize": -1,
+                "bodySize": ex.requestSize
+            ]
+            if let qb = reqBody?.decodedData, !qb.isEmpty {
+                requestObj["postData"] = [
+                    "mimeType": "application/octet-stream",
+                    "text": String(data: qb, encoding: .utf8) ?? qb.base64EncodedString()
+                ]
+            }
+
+            var contentObj: [String: Any] = [
+                "size": ex.responseSize,
+                "mimeType": ex.contentType ?? "application/octet-stream"
+            ]
+            if let pb = respBody {
+                if let utf8 = pb.decodedData.flatMap({ String(data: $0, encoding: .utf8) }) {
+                    contentObj["text"] = utf8
+                } else {
+                    contentObj["text"] = pb.data
+                    contentObj["encoding"] = "base64"
+                }
+            }
+
+            let entry: [String: Any] = [
+                "startedDateTime": ex.start,
+                "time": ex.duration,
+                "request": requestObj,
+                "response": [
+                    "status": ex.status,
+                    "statusText": "",
+                    "httpVersion": detail?.proto ?? "HTTP/1.1",
+                    "cookies": [[String: Any]](),
+                    "headers": respHeaders,
+                    "content": contentObj,
+                    "redirectURL": "",
+                    "headersSize": -1,
+                    "bodySize": ex.responseSize
+                ],
+                "cache": [String: Any](),
+                "timings": [
+                    "send": 0,
+                    "wait": detail?.ttfb ?? ex.duration,
+                    "receive": max(0, ex.duration - (detail?.ttfb ?? 0))
+                ]
+            ]
+            entries.append(entry)
+        }
+
+        let harRoot: [String: Any] = [
+            "log": [
+                "version": "1.2",
+                "creator": [
+                    "name": "Concord iOS",
+                    "version": "1.2.0"
+                ],
+                "entries": entries
+            ]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: harRoot, options: [.prettyPrinted])
+        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("Concord-Captures.har")
+        try data.write(to: outURL, options: .atomic)
+        return outURL
     }
 
     // MARK: - Profiles & Subscriptions
@@ -1013,7 +1409,7 @@ final class ConcordStore: ObservableObject {
         }
         if let ans: ConcordMitmQueryAnswer = try? await callTunnelDecoded(
             method: "mitm.query",
-            params: ["filter": filter, "limit": 50]
+            params: ["filter": filter, "limit": 64]
         ) {
             mitmCaptureAnswer = ans
         }
@@ -1055,7 +1451,11 @@ final class ConcordStore: ObservableObject {
     }
 
     func selectProxy(group: String, proxy: String) async {
-        proxySelections[group] = proxy
+        if proxy.isEmpty {
+            proxySelections.removeValue(forKey: group)
+        } else {
+            proxySelections[group] = proxy
+        }
         saveState()
         guard isConnected else { return }
         do {
@@ -1115,6 +1515,43 @@ final class ConcordStore: ObservableObject {
         await refreshProxyGroups()
     }
 
+    func testAllVisibleGroups() async {
+        guard isConnected, let pg = proxyGroups else { return }
+        isTestingAllGroups = true
+        defer { isTestingAllGroups = false }
+
+        var uniqueTargets: [(String, String)] = []
+        var seen = Set<String>()
+        for g in pg.groups where !g.hidden {
+            let url = g.testUrl.isEmpty ? networkOptions.delayTestURL : g.testUrl
+            for m in g.all ?? [] where !seen.contains(m) {
+                seen.insert(m)
+                uniqueTargets.append((m, url))
+            }
+        }
+
+        let timeoutMs = networkOptions.delayTestTimeoutMs
+        await withTaskGroup(of: (String, Int?).self) { taskGroup in
+            for (member, url) in uniqueTargets {
+                taskGroup.addTask { [weak self] in
+                    guard let self else { return (member, nil) }
+                    let res: ConcordDelayResult? = try? await self.callTunnelDecoded(
+                        method: "delay.test",
+                        params: ["proxy": member, "url": url, "timeout": timeoutMs]
+                    )
+                    return (member, res?.value)
+                }
+            }
+            for await (member, val) in taskGroup {
+                if let val {
+                    nodeDelays[member] = val
+                }
+            }
+        }
+        await refreshProxyGroups()
+        showBanner("已完成 \(uniqueTargets.count) 个策略节点的延迟测试")
+    }
+
     func refreshProviders() async {
         guard isConnected else { return }
         if let list: ConcordProviderList = try? await callTunnelDecoded(method: "provider.list") {
@@ -1128,9 +1565,9 @@ final class ConcordStore: ObservableObject {
             _ = try await callTunnelRPC(method: "provider.update", params: ["name": name])
             await refreshProviders()
             await refreshProxyGroups()
-            showBanner("已更新节点集「\(name)」")
+            showBanner("已更新外部资源「\(name)」")
         } catch {
-            errorMessage = "更新节点集失败：\(error.localizedDescription)"
+            errorMessage = "更新外部资源失败：\(error.localizedDescription)"
         }
     }
 
@@ -1146,6 +1583,7 @@ final class ConcordStore: ObservableObject {
         guard isConnected else { return }
         _ = try? await callTunnelRPC(method: "connection.close", params: ["all": true])
         await pollRuntimeSnapshot()
+        showBanner("已断开全部活跃连接")
     }
 
     func clearTunnelLogs() async {
@@ -1156,7 +1594,7 @@ final class ConcordStore: ObservableObject {
 
     // MARK: - Extension IPC Transport
 
-    private func pollRuntimeSnapshot() async {
+    func pollRuntimeSnapshot() async {
         guard let resp = try? await sendExtensionRequest(.snapshot),
               resp.ok,
               let data = resp.payload,
@@ -1164,15 +1602,17 @@ final class ConcordStore: ObservableObject {
             return
         }
         runtimeSnapshot = snap
+        peakDownRate = max(peakDownRate, snap.traffic.down)
+        peakUpRate = max(peakUpRate, snap.traffic.up)
 
         var nextDown = downRateHistory
         nextDown.append(snap.traffic.down)
-        if nextDown.count > 36 { nextDown.removeFirst(nextDown.count - 36) }
+        if nextDown.count > 48 { nextDown.removeFirst(nextDown.count - 48) }
         downRateHistory = nextDown
 
         var nextUp = upRateHistory
         nextUp.append(snap.traffic.up)
-        if nextUp.count > 36 { nextUp.removeFirst(nextUp.count - 36) }
+        if nextUp.count > 48 { nextUp.removeFirst(nextUp.count - 48) }
         upRateHistory = nextUp
     }
 

@@ -1,9 +1,9 @@
 import Foundation
 import Network
 
-/// Lightweight, stateless MCP (Model Context Protocol, Streamable HTTP `2025-03-26` / `2024-11-05`)
+/// Stateless MCP (Model Context Protocol, Streamable HTTP `2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05`)
 /// server running inside `PacketTunnelProvider` (`127.0.0.1:6171/v1/mcp`, or `0.0.0.0:6171/v1/mcp` +
-/// Tailscale `tailscaleInbound` when `allowPeerAccess` is enabled).
+/// Tailscale `tailscaleInbound` when `allowPeerAccess` is enabled), aligned with Surge 6.11 `SGMCPServer`.
 final class TunnelMcpServer {
     struct HostContext {
         var snapshotProvider: () -> TunnelIPC.RuntimeSnapshot
@@ -19,6 +19,7 @@ final class TunnelMcpServer {
     private let hostContext: HostContext
 
     private let maxRequestBytes = 512 * 1024
+    private let maxToolOutputBytes = 192 * 1024
 
     init(hostContext: HostContext) {
         self.hostContext = hostContext
@@ -208,6 +209,7 @@ final class TunnelMcpServer {
             let healthObj: [String: Any] = [
                 "ok": true,
                 "server": "concord-ios-mcp",
+                "version": "1.2.0",
                 "uptimeSeconds": snap.uptimeSeconds,
                 "memoryFootprintMB": snap.memoryFootprintMB,
                 "toolsCount": Self.toolDefinitions.count
@@ -225,12 +227,12 @@ final class TunnelMcpServer {
         if method == "GET" {
             let accept = headers["accept"]?.lowercased() ?? ""
             if accept.contains("text/event-stream") {
-                // Per MCP 2025-03-26 Streamable HTTP specification, stateless servers return 405 on GET SSE probes.
                 sendHTTP(on: connection, status: "405 Method Not Allowed", contentType: "text/plain", body: Data())
             } else {
                 let info: [String: Any] = [
-                    "name": "concord-ios-mcp",
-                    "version": "1.1.0",
+                    "name": "concord",
+                    "title": "Concord iOS",
+                    "version": "1.2.0",
                     "protocol": "mcp-streamable-http",
                     "tools": Self.toolDefinitions.count
                 ]
@@ -273,7 +275,7 @@ final class TunnelMcpServer {
                 sendHTTP(on: connection, status: "200 OK", contentType: "application/json", body: data)
             }
         } else {
-            let inv = Self.rpcErrorObject(id: NSNull(), code: -32600, message: "Invalid Request")
+            let inv = Self.rpcErrorObject(id: NSNull(), code: -32600, message: "Expected a JSON-RPC 2.0 message.")
             let data = (try? JSONSerialization.data(withJSONObject: inv)) ?? Data()
             sendHTTP(on: connection, status: "200 OK", contentType: "application/json", body: data)
         }
@@ -317,7 +319,7 @@ final class TunnelMcpServer {
         head += "Content-Type: \(contentType)\r\n"
         head += "Content-Length: \(body.count)\r\n"
         head += "Access-Control-Allow-Origin: *\r\n"
-        head += "Access-Control-Allow-Headers: Content-Type, Authorization, X-Key, X-API-Key, Mcp-Session-Id\r\n"
+        head += "Access-Control-Allow-Headers: Content-Type, Authorization, X-Key, X-API-Key, Mcp-Session-Id, MCP-Protocol-Version\r\n"
         head += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         head += "Connection: close\r\n\r\n"
 
@@ -328,16 +330,15 @@ final class TunnelMcpServer {
         })
     }
 
-    // MARK: - MCP JSON-RPC 2.0 Dispatcher
+    // MARK: - MCP JSON-RPC 2.0 Dispatcher (Surge 6.11 `SGMCPServer` parity)
 
     private func handleJSONRPCMessage(_ msg: [String: Any]) async -> [String: Any]? {
         let hasId = msg.keys.contains("id") && !(msg["id"] is NSNull)
         let rpcId: Any = msg["id"] ?? NSNull()
         guard let method = msg["method"] as? String else {
-            return hasId ? Self.rpcErrorObject(id: rpcId, code: -32600, message: "Missing method") : nil
+            return hasId ? Self.rpcErrorObject(id: rpcId, code: -32600, message: "The message has no method.") : nil
         }
 
-        // Notifications require no JSON-RPC response body.
         if !hasId || method.hasPrefix("notifications/") {
             return nil
         }
@@ -346,19 +347,20 @@ final class TunnelMcpServer {
 
         switch method {
         case "initialize":
-            let clientVersion = (params["protocolVersion"] as? String) ?? "2025-03-26"
-            let supported = ["2025-03-26", "2024-11-05"]
-            let negotiated = supported.contains(clientVersion) ? clientVersion : "2025-03-26"
+            let supported = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+            let clientVersion = (params["protocolVersion"] as? String) ?? "2025-06-18"
+            let negotiated = supported.contains(clientVersion) ? clientVersion : "2025-06-18"
             return Self.rpcResultObject(id: rpcId, result: [
                 "protocolVersion": negotiated,
                 "capabilities": [
                     "tools": ["listChanged": false]
                 ],
                 "serverInfo": [
-                    "name": "concord-ios-mcp",
-                    "version": "1.1.0"
+                    "name": "concord",
+                    "title": "Concord iOS",
+                    "version": "1.2.0"
                 ],
-                "instructions": "Concord iOS PacketTunnel MCP server controlling Rust proxy routing, proxy groups, MITM captures, Surge modules, DNS, and Tailscale mesh."
+                "instructions": "Concord iOS PacketTunnel MCP server controlling Rust userspace TUN routing, Clash/Mihomo policy groups, MITM decrypted HTTP captures, HAR exports, Surge modules, internal DNS, diagnostics, and Tailscale mesh."
             ])
 
         case "ping":
@@ -371,17 +373,27 @@ final class TunnelMcpServer {
 
         case "tools/call":
             guard let toolName = params["name"] as? String else {
-                return Self.rpcErrorObject(id: rpcId, code: -32602, message: "Missing tool name")
+                return Self.rpcErrorObject(id: rpcId, code: -32602, message: "The argument 'name' is required.")
             }
-            let args = (params["arguments"] as? [String: Any]) ?? [:]
+            let args: [String: Any]
+            if let rawArgs = params["arguments"], !(rawArgs is NSNull) {
+                guard let dict = rawArgs as? [String: Any] else {
+                    return Self.rpcErrorObject(id: rpcId, code: -32602, message: "The arguments must be an object.")
+                }
+                args = dict
+            } else {
+                args = [:]
+            }
+
             stateLock.lock()
             handledCallCount += 1
             stateLock.unlock()
 
-            let (text, isError) = await executeTool(name: toolName, args: args)
+            let (rawText, isError) = await executeTool(name: toolName, args: args)
+            let safeText = truncateIfNeeded(rawText)
             return Self.rpcResultObject(id: rpcId, result: [
                 "content": [
-                    ["type": "text", "text": text]
+                    ["type": "text", "text": safeText]
                 ],
                 "isError": isError
             ])
@@ -389,6 +401,14 @@ final class TunnelMcpServer {
         default:
             return Self.rpcErrorObject(id: rpcId, code: -32601, message: "Method not found: \(method)")
         }
+    }
+
+    private func truncateIfNeeded(_ text: String) -> String {
+        let utf8 = text.utf8
+        guard utf8.count > maxToolOutputBytes else { return text }
+        let prefixData = Data(utf8.prefix(maxToolOutputBytes))
+        let prefixStr = String(decoding: prefixData, as: UTF8.self)
+        return "\(prefixStr)\n\n[Truncated: \(maxToolOutputBytes) of \(utf8.count) bytes shown. Narrow the request with the tool's filters or limits.]"
     }
 
     private static func rpcResultObject(id: Any, result: Any) -> [String: Any] {
@@ -399,7 +419,7 @@ final class TunnelMcpServer {
         ["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]]
     }
 
-    // MARK: - 25 Concord MCP Tools Implementation
+    // MARK: - 28 Concord MCP Tools Implementation
 
     private func executeTool(name: String, args: [String: Any]) async -> (String, Bool) {
         do {
@@ -481,17 +501,54 @@ final class TunnelMcpServer {
                 guard let proxy = args["proxy"] as? String else {
                     return ("Missing required 'proxy'", true)
                 }
-                var params: [String: Any] = [
-                    "proxy": proxy,
-                    "timeout": (args["timeoutMs"] as? Int) ?? 5000
-                ]
-                if let url = args["url"] as? String, !url.isEmpty {
-                    params["url"] = url
-                } else {
-                    params["url"] = "https://www.gstatic.com/generate_204"
-                }
-                let raw = try await ConcordCoreSession.shared.callRaw(method: "delay.test", paramsObject: params)
+                let timeout = (args["timeoutMs"] as? Int) ?? 5000
+                let url = ((args["url"] as? String)?.isEmpty == false)
+                    ? (args["url"] as! String)
+                    : "https://www.gstatic.com/generate_204"
+                let raw = try await ConcordCoreSession.shared.callRaw(
+                    method: "delay.test",
+                    paramsObject: ["proxy": proxy, "url": url, "timeout": timeout]
+                )
                 return (Self.prettyData(raw), false)
+
+            case "concord_test_group_delays":
+                let groups: ConcordProxyGroups = try await ConcordCoreSession.shared.call(method: "proxy.groups")
+                let targetGroup = (args["group"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let timeout = (args["timeoutMs"] as? Int) ?? 5000
+                var targets: [(String, String)] = []
+                var seen = Set<String>()
+
+                for g in groups.groups {
+                    if !targetGroup.isEmpty && g.name != targetGroup { continue }
+                    if targetGroup.isEmpty && g.hidden { continue }
+                    let testUrl = g.testUrl.isEmpty ? "https://www.gstatic.com/generate_204" : g.testUrl
+                    for m in g.all ?? [] where !seen.contains(m) {
+                        seen.insert(m)
+                        targets.append((m, testUrl))
+                    }
+                }
+
+                if targets.isEmpty {
+                    return ("No matching policy group or members found", true)
+                }
+
+                var results: [[String: Any]] = []
+                await withTaskGroup(of: (String, Int).self) { tg in
+                    for (member, url) in targets {
+                        tg.addTask {
+                            let res: ConcordDelayResult? = try? await ConcordCoreSession.shared.call(
+                                method: "delay.test",
+                                paramsObject: ["proxy": member, "url": url, "timeout": timeout]
+                            )
+                            return (member, res?.value ?? -1)
+                        }
+                    }
+                    for await (member, ms) in tg {
+                        results.append(["proxy": member, "delayMs": ms])
+                    }
+                }
+                results.sort { ($0["proxy"] as? String ?? "") < ($1["proxy"] as? String ?? "") }
+                return (Self.prettyJSON(["tested": results.count, "results": results]), false)
 
             case "concord_list_providers":
                 let raw = try await ConcordCoreSession.shared.callRaw(method: "provider.list")
@@ -547,7 +604,7 @@ final class TunnelMcpServer {
                    let rules = obj["rules"] as? [[String: Any]] {
                     let filtered = rules.filter { r in
                         guard !query.isEmpty else { return true }
-                        let line = "\(r["type"] ?? "") \(r["payload"] ?? "") \(r["proxy"] ?? "")"
+                        let line = "\(r["type"] ?? "") \(r["payload"] ?? "") \(r["target"] ?? "")"
                         return line.localizedCaseInsensitiveContains(query)
                     }
                     return (Self.prettyJSON([
@@ -562,10 +619,10 @@ final class TunnelMcpServer {
                 guard let domain = args["name"] as? String, !domain.isEmpty else {
                     return ("Missing required 'name' (domain)", true)
                 }
-                let recordType = (args["type"] as? String) ?? "A"
+                let recordType = ((args["type"] as? String) ?? (args["qtype"] as? String) ?? "A").uppercased()
                 let raw = try await ConcordCoreSession.shared.callRaw(
                     method: "dns.query",
-                    paramsObject: ["name": domain, "type": recordType]
+                    paramsObject: ["name": domain, "qtype": recordType]
                 )
                 return (Self.prettyData(raw), false)
 
@@ -577,12 +634,71 @@ final class TunnelMcpServer {
                 return (Self.prettyJSON(["clearedDnsCache": true]), false)
 
             case "concord_probe_outbound_ip":
-                var params: [String: Any] = [:]
-                if let proxy = args["proxy"] as? String, !proxy.isEmpty {
-                    params["proxy"] = proxy
+                var targetProxy = (args["proxy"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if targetProxy.isEmpty {
+                    if let pg: ConcordProxyGroups = try? await ConcordCoreSession.shared.call(method: "proxy.groups"),
+                       let first = pg.groups.first(where: { !$0.hidden }) {
+                        targetProxy = first.name
+                    } else {
+                        targetProxy = "DIRECT"
+                    }
                 }
-                let raw = try await ConcordCoreSession.shared.callRaw(method: "probe.outboundIp", paramsObject: params)
+                let raw = try await ConcordCoreSession.shared.callRaw(
+                    method: "probe.outboundIp",
+                    paramsObject: [
+                        "proxy": targetProxy,
+                        "urls": [
+                            "https://api.ip.sb/geoip",
+                            "https://ipinfo.io/json",
+                            "https://1.1.1.1/cdn-cgi/trace"
+                        ],
+                        "timeout": 6000
+                    ]
+                )
                 return (Self.prettyData(raw), false)
+
+            case "concord_run_diagnostics":
+                let snap = hostContext.snapshotProvider()
+                let dnsStart = Date()
+                let dnsRaw = try? await ConcordCoreSession.shared.callRaw(
+                    method: "dns.query",
+                    paramsObject: ["name": "www.apple.com", "qtype": "A"]
+                )
+                let dnsMs = Int(Date().timeIntervalSince(dnsStart) * 1000)
+                let dnsObj = dnsRaw.flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [String: Any]()
+
+                var primaryPolicy = "DIRECT"
+                if let pg: ConcordProxyGroups = try? await ConcordCoreSession.shared.call(method: "proxy.groups"),
+                   let first = pg.groups.first(where: { !$0.hidden }) {
+                    primaryPolicy = first.now ?? first.name
+                }
+                let delayRes: ConcordDelayResult? = try? await ConcordCoreSession.shared.call(
+                    method: "delay.test",
+                    paramsObject: ["proxy": primaryPolicy, "url": "https://www.gstatic.com/generate_204", "timeout": 5000]
+                )
+                let ipRaw = try? await ConcordCoreSession.shared.callRaw(
+                    method: "probe.outboundIp",
+                    paramsObject: [
+                        "proxy": primaryPolicy,
+                        "urls": ["https://api.ip.sb/geoip", "https://1.1.1.1/cdn-cgi/trace"],
+                        "timeout": 5000
+                    ]
+                )
+                let ipObj = ipRaw.flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [String: Any]()
+
+                return (Self.prettyJSON([
+                    "memoryFootprintMB": snap.memoryFootprintMB,
+                    "memoryLimitMB": snap.memoryLimitMB,
+                    "uptimeSeconds": snap.uptimeSeconds,
+                    "openConnections": snap.openConnectionCount,
+                    "dnsLookupMs": dnsMs,
+                    "dnsResult": dnsObj,
+                    "testedPolicy": primaryPolicy,
+                    "policyLatencyMs": delayRes?.value ?? -1,
+                    "outboundIp": ipObj,
+                    "tailscaleState": snap.tailscaleBrief?.state ?? "disabled",
+                    "tailscaleIPv4": snap.tailscaleBrief?.ipv4 as Any
+                ]), false)
 
             case "concord_get_logs":
                 if (args["clear"] as? Bool) == true {
@@ -643,6 +759,52 @@ final class TunnelMcpServer {
                     "responseBodyPreview": respBody?.result?.previewText as Any
                 ]), false)
 
+            case "concord_export_captures_har":
+                let limit = max(1, min(30, (args["limit"] as? Int) ?? 15))
+                var filter: [String: Any] = [:]
+                if let q = args["query"] as? String, !q.isEmpty {
+                    filter["text"] = q
+                }
+                let ans: ConcordMitmQueryAnswer = try await ConcordCoreSession.shared.call(
+                    method: "mitm.query",
+                    paramsObject: ["filter": filter, "limit": limit]
+                )
+                var entries: [[String: Any]] = []
+                for ex in ans.exchanges {
+                    let detailRes: ConcordMitmExchangeResult? = try? await ConcordCoreSession.shared.call(
+                        method: "mitm.exchange",
+                        paramsObject: ["id": ex.id]
+                    )
+                    let d = detailRes?.result
+                    let reqHeaders = (d?.requestHeader ?? [:]).flatMap { k, vals in vals.map { ["name": k, "value": $0] } }
+                    let respHeaders = (d?.responseHeader ?? [:]).flatMap { k, vals in vals.map { ["name": k, "value": $0] } }
+                    entries.append([
+                        "startedDateTime": ex.start,
+                        "time": ex.duration,
+                        "request": [
+                            "method": ex.method,
+                            "url": ex.url,
+                            "httpVersion": d?.proto ?? "HTTP/1.1",
+                            "headers": reqHeaders,
+                            "bodySize": ex.requestSize
+                        ],
+                        "response": [
+                            "status": ex.status,
+                            "httpVersion": d?.proto ?? "HTTP/1.1",
+                            "headers": respHeaders,
+                            "bodySize": ex.responseSize
+                        ]
+                    ])
+                }
+                let har: [String: Any] = [
+                    "log": [
+                        "version": "1.2",
+                        "creator": ["name": "Concord iOS MCP", "version": "1.2.0"],
+                        "entries": entries
+                    ]
+                ]
+                return (Self.prettyJSON(har), false)
+
             case "concord_tailscale_status":
                 let raw = try await ConcordCoreSession.shared.callRaw(
                     method: "mesh.status",
@@ -688,101 +850,124 @@ final class TunnelMcpServer {
         return String(data: data, encoding: .utf8) ?? "{}"
     }
 
-    // MARK: - Tool Schema Definitions
+    // MARK: - 28 Tool Schema Definitions (with MCP 2025-06-18 `title` & `annotations`)
 
     static let toolDefinitions: [[String: Any]] = [
-        tool("concord_get_status", "Get overall tunnel status, physical memory footprint (against iOS 50 MB limit), traffic rates, active connection count, outbound mode, Tailscale IP, and MCP server info."),
-        tool("concord_get_core_stats", "Get Concord engine internal memory breakdown (rules, DNS cache, Fake-IP, connections, MITM leaf cache, Tailscale Go heap).", props: [
+        tool("concord_get_status", title: "Get Status", "Get overall tunnel status, physical memory footprint (against iOS 50 MB limit), traffic rates, active connection count, outbound mode, Tailscale IP, and MCP server info.", readOnly: true),
+        tool("concord_get_core_stats", title: "Get Core Memory Stats", "Get Concord engine internal memory breakdown (rules, DNS cache, Fake-IP, connections, QuickJS slots, Tailscale Go heap).", props: [
             "view": ["type": "string", "enum": ["summary", "detail"], "description": "Memory stats detail level (default: detail)"]
-        ]),
-        tool("concord_release_memory", "Trigger lossless buffer pool and allocator page release inside the PacketTunnel extension."),
-        tool("concord_get_warnings", "List structured configuration warnings reported by Concord for the active profile."),
-        tool("concord_get_outbound_mode", "Read current general routing settings including outbound mode (rule / global / direct) and group selections."),
-        tool("concord_set_outbound_mode", "Switch Concord outbound routing mode without restarting the tunnel.", props: [
+        ], readOnly: true),
+        tool("concord_release_memory", title: "Release Idle Memory", "Trigger lossless buffer pool and allocator page release inside the PacketTunnel extension.", readOnly: false, idempotent: true),
+        tool("concord_get_warnings", title: "Get Warnings", "List structured configuration warnings reported by Concord for the active profile.", readOnly: true),
+        tool("concord_get_outbound_mode", title: "Get Outbound Mode", "Read current general routing settings including outbound mode (rule / global / direct) and group selections.", readOnly: true),
+        tool("concord_set_outbound_mode", title: "Set Outbound Mode", "Switch Concord outbound routing mode without restarting the tunnel.", props: [
             "mode": ["type": "string", "enum": ["rule", "global", "direct"], "description": "Target outbound routing mode"]
-        ], required: ["mode"]),
-        tool("concord_list_proxy_groups", "List all Clash/Mihomo proxy groups, their active selection, candidate nodes, and latency history.", props: [
+        ], required: ["mode"], readOnly: false, idempotent: true),
+        tool("concord_list_proxy_groups", title: "List Policy Groups", "List all Clash/Mihomo policy groups, their active selection, candidate nodes, and latency history.", props: [
             "includeStates": ["type": "boolean", "description": "Include node delay history and alive flags (default: true)"]
-        ]),
-        tool("concord_select_proxy", "Select an outbound node in a `select` or `smart` proxy group.", props: [
-            "group": ["type": "string", "description": "Proxy group name"],
+        ], readOnly: true),
+        tool("concord_select_proxy", title: "Select Group Policy", "Select an outbound node in a `select` or `smart` policy group.", props: [
+            "group": ["type": "string", "description": "Policy group name"],
             "proxy": ["type": "string", "description": "Selected node name (empty string clears manual pin on smart group)"]
-        ], required: ["group", "proxy"]),
-        tool("concord_test_proxy_delay", "Run a live URL latency test on a specific proxy node or group.", props: [
+        ], required: ["group", "proxy"], readOnly: false, idempotent: true),
+        tool("concord_test_proxy_delay", title: "Test Policy Delay", "Run a live URL latency test on a specific proxy node or policy group.", props: [
             "proxy": ["type": "string", "description": "Proxy node or group name"],
             "url": ["type": "string", "description": "Optional probe URL"],
             "timeoutMs": ["type": "integer", "description": "Timeout in milliseconds (default: 5000)"]
-        ], required: ["proxy"]),
-        tool("concord_list_providers", "List external proxy-providers configured in the active profile."),
-        tool("concord_update_provider", "Fetch and reload an external proxy-provider by name.", props: [
+        ], required: ["proxy"], readOnly: true, openWorld: true),
+        tool("concord_test_group_delays", title: "Test Policy Group Delays", "Concurrently benchmark all policies in a specific policy group, or all visible policy groups when omitted.", props: [
+            "group": ["type": "string", "description": "Optional policy group name; omit to test all visible groups"],
+            "timeoutMs": ["type": "integer", "description": "Timeout in milliseconds (default: 5000)"]
+        ], readOnly: true, openWorld: true),
+        tool("concord_list_providers", title: "List External Providers", "List external proxy-providers configured in the active profile.", readOnly: true),
+        tool("concord_update_provider", title: "Update External Provider", "Fetch and reload an external proxy-provider by name.", props: [
             "name": ["type": "string", "description": "Proxy provider name"]
-        ], required: ["name"]),
-        tool("concord_get_traffic", "Read current upload/download rates and cumulative byte counters, optionally resetting totals.", props: [
+        ], required: ["name"], readOnly: false, openWorld: true),
+        tool("concord_get_traffic", title: "Get Traffic", "Read current upload/download rates and cumulative byte counters, optionally resetting totals.", props: [
             "reset": ["type": "boolean", "description": "Reset cumulative traffic counters"]
-        ]),
-        tool("concord_list_connections", "List active TCP/UDP connections passing through the tunnel with matched rule and proxy chains.", props: [
+        ], readOnly: false),
+        tool("concord_list_connections", title: "List Active Connections", "List active TCP/UDP connections passing through the tunnel with matched rule and proxy chains.", props: [
             "query": ["type": "string", "description": "Optional substring filter on host, IP, rule, or chain"],
             "limit": ["type": "integer", "description": "Max items to return (1..200, default: 50)"]
-        ]),
-        tool("concord_close_connections", "Close specific active connections by ID or close all connections.", props: [
+        ], readOnly: true),
+        tool("concord_close_connections", title: "Kill Connections", "Close specific active connections by ID or close all connections.", props: [
             "ids": ["type": "array", "items": ["type": "integer"], "description": "Connection IDs to terminate"],
             "all": ["type": "boolean", "description": "Set true to close every active connection"]
-        ]),
-        tool("concord_list_rules", "List active routing rules in force.", props: [
-            "query": ["type": "string", "description": "Optional filter keyword"],
+        ], readOnly: false, destructive: true),
+        tool("concord_list_rules", title: "List Effective Rules", "List effective routing rules in matching order, including module-injected rules.", props: [
+            "query": ["type": "string", "description": "Optional filter keyword on rule type, payload, or target policy"],
             "limit": ["type": "integer", "description": "Max rules to return (default: 100)"]
-        ]),
-        tool("concord_dns_query", "Resolve a domain name through Concord's internal DNS engine.", props: [
+        ], readOnly: true),
+        tool("concord_dns_query", title: "DNS Lookup", "Resolve a domain name through Concord's internal DNS engine.", props: [
             "name": ["type": "string", "description": "Domain name to resolve"],
-            "type": ["type": "string", "description": "DNS record type (A, AAAA, HTTPS, TXT; default: A)"]
-        ], required: ["name"]),
-        tool("concord_flush_dns", "Clear Concord's DNS cache and optionally flush Fake-IP mappings.", props: [
+            "type": ["type": "string", "description": "DNS record type (A, AAAA, HTTPS, CNAME, TXT; default: A)"]
+        ], required: ["name"], readOnly: true, openWorld: true),
+        tool("concord_flush_dns", title: "Flush DNS Cache", "Clear Concord's DNS cache and optionally flush Fake-IP mappings.", props: [
             "flushFakeIp": ["type": "boolean", "description": "Also flush Fake-IP table (default: true)"]
-        ]),
-        tool("concord_probe_outbound_ip", "Probe the external public IPv4/IPv6 address and ASN seen through an outbound proxy.", props: [
-            "proxy": ["type": "string", "description": "Optional proxy/group name"]
-        ]),
-        tool("concord_get_logs", "Read recent Concord engine logs buffered in PacketTunnel.", props: [
+        ], readOnly: false, idempotent: true),
+        tool("concord_probe_outbound_ip", title: "Probe Outbound IP", "Probe the external public IPv4/IPv6 address, country, and ASN seen through an outbound policy.", props: [
+            "proxy": ["type": "string", "description": "Optional policy/proxy name; defaults to primary policy group"]
+        ], readOnly: true, openWorld: true),
+        tool("concord_run_diagnostics", title: "Run Network Diagnostics", "Run an automated multi-step health check covering PacketTunnel memory, internal DNS latency, active policy latency, outbound IP, and Tailscale status.", readOnly: true, openWorld: true),
+        tool("concord_get_logs", title: "Get Logs", "Read recent Concord engine logs buffered in PacketTunnel.", props: [
             "level": ["type": "string", "description": "Optional level filter (debug, info, warning, error)"],
             "query": ["type": "string", "description": "Optional substring filter"],
             "limit": ["type": "integer", "description": "Max log lines (default: 80)"],
             "clear": ["type": "boolean", "description": "Clear log buffer"]
-        ]),
-        tool("concord_mitm_status", "Inspect MITM Root CA certificate status and active Surge/Loon/QX/Stash module statuses."),
-        tool("concord_mitm_fetch_modules", "Re-download remote JavaScript resources referenced by installed Surge modules.", props: [
+        ], readOnly: false),
+        tool("concord_mitm_status", title: "Get MitM & Module Status", "Inspect MITM Root CA certificate status and active Surge/Loon/QX/Stash module statuses.", readOnly: true),
+        tool("concord_mitm_fetch_modules", title: "Fetch Module Scripts", "Re-download remote JavaScript resources referenced by installed Surge modules.", props: [
             "name": ["type": "string", "description": "Optional module engine key; omit to refresh all"]
-        ]),
-        tool("concord_mitm_query_captures", "Query recent HTTP/HTTPS exchanges captured by Concord MITM.", props: [
+        ], readOnly: false, openWorld: true),
+        tool("concord_mitm_query_captures", title: "List Captured HTTP Requests", "Query recent HTTP/HTTPS exchanges captured by Concord MITM.", props: [
             "query": ["type": "string", "description": "Optional URL/host/method filter"],
             "limit": ["type": "integer", "description": "Max exchanges (1..64, default: 30)"]
-        ]),
-        tool("concord_mitm_get_exchange", "Inspect full request/response headers, rewrite actions, and decoded body previews of a captured MITM exchange.", props: [
+        ], readOnly: true),
+        tool("concord_mitm_get_exchange", title: "Get Captured HTTP Exchange", "Inspect full request/response headers, rewrite actions, and decoded body previews of a captured MITM exchange.", props: [
             "id": ["type": "integer", "description": "Exchange ID from concord_mitm_query_captures"]
-        ], required: ["id"]),
-        tool("concord_tailscale_status", "Get Tailscale mesh status, this iPhone's Tailnet IPv4/IPv6, login URL state, and peer list."),
-        tool("concord_tailscale_ping", "Ping a Tailnet peer IP over Tailscale to check direct vs DERP relay latency.", props: [
+        ], required: ["id"], readOnly: true),
+        tool("concord_export_captures_har", title: "Export Captures as HAR", "Export captured HTTP/HTTPS exchanges in standard HAR 1.2 JSON format.", props: [
+            "query": ["type": "string", "description": "Optional URL/host filter"],
+            "limit": ["type": "integer", "description": "Max entries to include (1..30, default: 15)"]
+        ], readOnly: true),
+        tool("concord_tailscale_status", title: "Get Tailscale Status", "Get Tailscale mesh status, this iPhone's Tailnet IPv4/IPv6, login URL state, and peer list.", readOnly: true),
+        tool("concord_tailscale_ping", title: "Ping Tailscale Peer", "Ping a Tailnet peer IP over Tailscale to check direct vs DERP relay latency.", props: [
             "addr": ["type": "string", "description": "Peer Tailscale IP (e.g. 100.x.y.z)"],
             "timeoutMs": ["type": "integer", "description": "Timeout in milliseconds (default: 3000)"]
-        ], required: ["addr"])
+        ], required: ["addr"], readOnly: true, openWorld: true)
     ]
 
     private static func tool(
         _ name: String,
+        title: String,
         _ description: String,
         props: [String: [String: Any]] = [:],
-        required: [String] = []
+        required: [String] = [],
+        readOnly: Bool = true,
+        destructive: Bool = false,
+        idempotent: Bool = false,
+        openWorld: Bool = false
     ) -> [String: Any] {
         var schema: [String: Any] = [
             "type": "object",
-            "properties": props
+            "properties": props,
+            "additionalProperties": false
         ]
         if !required.isEmpty {
             schema["required"] = required
         }
         return [
             "name": name,
+            "title": title,
             "description": description,
-            "inputSchema": schema
+            "inputSchema": schema,
+            "annotations": [
+                "title": title,
+                "readOnlyHint": readOnly,
+                "destructiveHint": readOnly ? false : destructive,
+                "idempotentHint": readOnly ? true : idempotent,
+                "openWorldHint": openWorld
+            ]
         ]
     }
 }

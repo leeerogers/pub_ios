@@ -236,8 +236,10 @@ struct TailscaleConfigView: View {
             }
 
             Section {
-                NavigationLink(value: MoreRoute.mcp) {
-                    Label("前往配置 HTTP API & MCP 服务 (:\(store.mcpSettings.port)/v1/mcp)", systemImage: "terminal.fill")
+                Button {
+                    store.navigateToMore(.mcp)
+                } label: {
+                    Label("前往 AI 集成配置 MCP 服务器 (:\(store.mcpSettings.port)/v1/mcp)", systemImage: "sparkles.rectangle.stack.fill")
                 }
             }
         }
@@ -251,6 +253,7 @@ struct TailscaleConfigView: View {
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
+                    .accessibilityLabel("刷新 Tailscale 状态")
                 }
             }
         }
@@ -262,7 +265,7 @@ struct TailscaleConfigView: View {
     }
 }
 
-// MARK: - HTTP API & MCP Server Configuration View (Surge `http-api-mcp` style)
+// MARK: - Surge 6.11 "AI 集成" (HTTP API & MCP Server Configuration View)
 
 struct McpServerConfigView: View {
     @EnvironmentObject private var store: ConcordStore
@@ -272,7 +275,7 @@ struct McpServerConfigView: View {
     var body: some View {
         Form {
             Section {
-                Toggle("启用 MCP Streamable HTTP 服务", isOn: Binding(
+                Toggle("MCP 服务器", isOn: Binding(
                     get: { store.mcpSettings.enabled },
                     set: { val in
                         store.mcpSettings.enabled = val
@@ -280,7 +283,7 @@ struct McpServerConfigView: View {
                     }
                 ))
 
-                LabeledContent("监听端口") {
+                LabeledContent("访问端口") {
                     TextField("6171", text: $portText)
                         .keyboardType(.numberPad)
                         .multilineTextAlignment(.trailing)
@@ -288,7 +291,7 @@ struct McpServerConfigView: View {
                         .onSubmit { commitPort() }
                 }
 
-                Toggle("允许外部访问 (allow-peer-access)", isOn: Binding(
+                Toggle("允许 Wi-Fi 与外部网络访问 (allow-peer-access)", isOn: Binding(
                     get: { store.mcpSettings.allowPeerAccess },
                     set: { val in
                         store.mcpSettings.allowPeerAccess = val
@@ -306,33 +309,33 @@ struct McpServerConfigView: View {
                     ))
                 }
             } header: {
-                Text("MCP 服务端点 (/v1/mcp)")
+                Text("HTTP API & MCP 服务器")
             } footer: {
-                Text("与 Surge 6 的 http-api-mcp 保持一致，默认使用 6171/v1/mcp，常驻运行于后台 PacketTunnel 扩展进程，锁屏或切后台均不断连。")
+                Text("允许 Claude Code、Codex 等 AI 智能体通过 Model Context Protocol 查看和控制 Concord。端点为端口上的 /v1/mcp（默认 6171），兼容 2025-11-25 / 2025-06-18 / 2025-03-26 Streamable HTTP 协议，常驻于后台 PacketTunnel 扩展。")
             }
 
             Section {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("访问密钥（支持 Authorization: Bearer 或 X-Key 请求头，留空免密）")
+                    Text("访问密码 / X-Key（放在 X-Key 请求头或 Authorization: Bearer <密钥> 发送，留空免密）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    TextField("可选 Bearer / X-Key 密钥", text: $store.mcpSettings.apiKey)
+                    TextField("可选访问密钥", text: $store.mcpSettings.apiKey)
                         .font(.footnote.monospaced())
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
 
                 HStack {
-                    Button("随机生成高强度密钥") {
+                    Button("随机生成密钥") {
                         store.generateRandomMcpApiKey()
-                        store.showBanner("已生成并应用新的 MCP API Key")
+                        store.showBanner("已生成并应用新的访问密钥")
                     }
 
                     Spacer()
 
-                    Button("应用更改") {
+                    Button("保存并应用") {
                         commitPort()
-                        store.showBanner("MCP 服务设置已生效")
+                        store.showBanner("MCP 服务器设置已生效")
                     }
                     .fontWeight(.semibold)
                 }
@@ -340,13 +343,12 @@ struct McpServerConfigView: View {
                 Text("鉴权安全")
             }
 
-            Section("连接信息与一键导入") {
-                let endpoint = "http://\(store.preferredMcpReachableHost):\(store.mcpSettings.port)/v1/mcp"
+            Section {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("推荐接入 URL")
+                    Text("当前 MCP 端点")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text(endpoint)
+                    Text(store.mcpEndpointURLString)
                         .font(.footnote.monospaced())
                         .textSelection(.enabled)
                 }
@@ -358,21 +360,40 @@ struct McpServerConfigView: View {
                 }
 
                 Button {
-                    UIPasteboard.general.string = store.buildMcpClientConfigJSON()
-                    store.showBanner("已复制 mcpServers JSON 配置")
+                    UIPasteboard.general.string = store.buildClaudeCodeMcpCommand()
+                    store.showBanner("已复制 Claude Code 命令")
                 } label: {
-                    Label("复制 Claude / Hermes / Cursor MCP JSON 配置", systemImage: "doc.on.doc.fill")
+                    Label("复制 Claude Code 命令", systemImage: "terminal.fill")
                         .fontWeight(.medium)
+                }
+
+                Button {
+                    UIPasteboard.general.string = store.buildCodexMcpToml()
+                    store.showBanner("已复制 Codex 配置")
+                } label: {
+                    Label("复制 Codex 配置 (TOML)", systemImage: "curlybraces")
+                        .fontWeight(.medium)
+                }
+
+                Button {
+                    UIPasteboard.general.string = store.buildMcpClientConfigJSON()
+                    store.showBanner("已复制通用 MCP JSON 配置")
+                } label: {
+                    Label("复制通用客户端 JSON 配置 (Hermes / Cursor)", systemImage: "doc.on.doc.fill")
                 }
 
                 Button {
                     showToolsSheet = true
                 } label: {
-                    Label("查看内置的 25 个 Concord MCP 工具清单", systemImage: "wrench.and.screwdriver")
+                    Label("查看内置的 28 个 Concord MCP 工具清单", systemImage: "wrench.and.screwdriver")
                 }
+            } header: {
+                Text("AI 客户端一键接入")
+            } footer: {
+                Text("复制可直接用于 Claude Code、Codex 或其他 MCP 客户端的配置。配置中包含访问密钥，拥有控制 Concord 的完整权限。")
             }
         }
-        .navigationTitle("HTTP API & MCP")
+        .navigationTitle("AI 集成")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             portText = String(store.mcpSettings.port)
@@ -394,7 +415,7 @@ struct McpServerConfigView: View {
     private var mcpToolsListSheet: some View {
         let tools: [(String, String)] = [
             ("concord_get_status", "读取隧道状态、50MB 内存水位、实时流量、Tailscale IP 与出站模式"),
-            ("concord_get_core_stats", "拆解内核各组件内存占用（规则表、DNS、Fake-IP、MITM、Go 堆）"),
+            ("concord_get_core_stats", "拆解内核各组件内存占用（规则表、DNS、连接、QuickJS、Go 堆）"),
             ("concord_release_memory", "主动释放扩展空闲缓冲池与分配器内存页"),
             ("concord_get_warnings", "读取当前配置的结构化告警"),
             ("concord_get_outbound_mode", "读取当前路由模式与策略组选择映射"),
@@ -402,20 +423,23 @@ struct McpServerConfigView: View {
             ("concord_list_proxy_groups", "列出全部策略组、候选节点与延迟历史"),
             ("concord_select_proxy", "切换指定策略组的出站节点"),
             ("concord_test_proxy_delay", "对指定节点或策略组执行实时 URL 延迟测速"),
+            ("concord_test_group_delays", "并发测试指定策略组（或全部可见策略组）下所有节点的延迟"),
             ("concord_list_providers", "列出外部 Proxy Providers"),
             ("concord_update_provider", "远程拉取并热更新指定 Proxy Provider"),
             ("concord_get_traffic", "查询实时速率与累计流量，支持重置计数"),
-            ("concord_list_connections", "查询和过滤当前活跃 TCP/UDP 连接及命中规则"),
-            ("concord_close_connections", "按 ID 或全量强制断开活跃连接"),
-            ("concord_list_rules", "检索当前生效的分流规则表"),
+            ("concord_list_connections", "查询和过滤当前活动 TCP/UDP 连接及命中规则"),
+            ("concord_close_connections", "按 ID 或全量强制断开活动连接"),
+            ("concord_list_rules", "检索当前生效的分流规则表（含模块注入规则）"),
             ("concord_dns_query", "通过 Concord 内置 DNS 引擎解析指定域名记录"),
             ("concord_flush_dns", "清空 DNS 缓存与 Fake-IP 池"),
-            ("concord_probe_outbound_ip", "探测指定代理出站的公网 IPv4/IPv6 与 ASN"),
+            ("concord_probe_outbound_ip", "探测指定策略出站的公网 IPv4/IPv6、国家地区与 ASN"),
+            ("concord_run_diagnostics", "一键执行全面网络诊断（内存、内部 DNS、策略延迟、出口 IP、Tailscale）"),
             ("concord_get_logs", "按级别与关键字过滤读取内核实时日志"),
             ("concord_mitm_status", "查看 MITM CA 根证书与 Surge 模块运行生效状态"),
             ("concord_mitm_fetch_modules", "重新拉取模块引用的远程 JS 脚本资源"),
             ("concord_mitm_query_captures", "查询拦截的 HTTP/HTTPS 抓包摘要"),
             ("concord_mitm_get_exchange", "查看指定抓包 ID 的完整 Header、改写轨迹与解码 Body"),
+            ("concord_export_captures_har", "将已捕获的 HTTP/HTTPS 报文导出为标准 HAR 1.2 JSON"),
             ("concord_tailscale_status", "读取本机 Tailscale 状态、IP 与全部 Tailnet Peers"),
             ("concord_tailscale_ping", "通过 Tailscale Ping 测试到任意 Peer 的直连/DERP 延迟")
         ]

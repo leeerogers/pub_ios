@@ -1,13 +1,19 @@
 import NetworkExtension
 import SwiftUI
+import UIKit
 
-/// Surge 6-style Home console:
-/// - Top bar profile switcher capsule (`Profile ▾`) + instant tunnel switch
-/// - Outbound mode segmented strip (`直连` / `规则判定` / `全局代理`)
-/// - Dual-line live traffic sparkline chart + 50 MB PacketTunnel memory gauge
-/// - 2×2 Surge Quick Function Tiles (MitM, Modules, HTTP Capture, Tailscale + MCP)
+/// Surge 6.11 `SGUStartV6ViewController` Home Console:
+/// - Collapsible top-bar status capsule (`SGUStartSwitch`) + `自定义首页` (`CustomizeHomeSheet`)
+/// - Tactile `滑动以启动` / `滑动以停止` (`SGUStartSlider`) with VoiceOver single-tap accessibility
+/// - Stopped-state capability cards (`SGUStartStoppedContent`)
+/// - Modular live Dashboard Cards (`Activity`, `Outbound & Latency Hop Path`, `Policy Latency`, `Tailscale & MCP`, `Traffic Usage`, `Events`)
 struct DashboardView: View {
     @EnvironmentObject private var store: ConcordStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showCustomizeSheet = false
+    @State private var policyCardShowFastest = true
+    @State private var eventLevelFilter = "all"
+    @State private var isProbingPath = false
 
     private var memoryMB: Double {
         store.runtimeSnapshot?.memoryFootprintMB ?? 0
@@ -23,56 +29,72 @@ struct DashboardView: View {
         return .green
     }
 
+    private var shouldShowExpandedSlider: Bool {
+        switch store.homeSettings.switchStyle {
+        case .alwaysExpanded:
+            return true
+        case .alwaysCollapsed:
+            return false
+        case .collapsesWhenRunning:
+            return !store.isConnected
+        }
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
-                    engineHeaderCard
-                    outboundModeCard
-                    trafficAndMemoryCard
-                    quickFunctionGrid
-                    if let quota = store.activeProfile.quota {
-                        quotaCard(quota)
+                    if shouldShowExpandedSlider {
+                        SlideToStartSwitchCard()
                     }
-                    if let warnings = store.runtimeSnapshot?.warnings, !warnings.isEmpty {
-                        warningsCard(warnings)
+
+                    if !store.isConnected {
+                        stoppedIntroCards
                     }
+
+                    ForEach(store.homeSettings.visibleCards) { card in
+                        dashboardCard(for: card)
+                    }
+
+                    customizeFooterButton
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
                 .padding(.bottom, 28)
             }
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("Concord")
+            .navigationTitle("首页")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     profileMenuButton
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 12) {
-                        if store.isConnected {
-                            Button {
-                                Task {
-                                    await store.hotReloadTunnelIfConnected()
-                                    store.showBanner("已热重载配置")
-                                }
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                            .accessibilityLabel("热重载配置")
+                    HStack(spacing: 10) {
+                        if !shouldShowExpandedSlider || store.isConnected {
+                            collapsedStatusCapsule
                         }
+
+                        Button {
+                            showCustomizeSheet = true
+                        } label: {
+                            Image(systemName: "slider.horizontal.2.square")
+                        }
+                        .accessibilityLabel("自定义首页卡片")
                     }
                 }
+            }
+            .sheet(isPresented: $showCustomizeSheet) {
+                CustomizeHomeSheet()
             }
         }
     }
 
-    // MARK: - Top Bar Profile Switcher (Surge style)
+    // MARK: - Top Bar Profile Menu & Surge 6 Collapsed Status Capsule
 
     private var profileMenuButton: some View {
         Menu {
-            Section("切换激活配置") {
+            Section("切换配置") {
                 ForEach(store.profiles) { profile in
                     Button {
                         Task { await store.setActiveProfile(profile.id) }
@@ -89,18 +111,29 @@ struct DashboardView: View {
 
             Divider()
 
+            if store.isConnected {
+                Button {
+                    Task {
+                        await store.hotReloadTunnelIfConnected()
+                        store.showBanner("已重载当前配置")
+                    }
+                } label: {
+                    Label("重载配置", systemImage: "arrow.clockwise")
+                }
+            }
+
             if store.activeProfile.subscriptionURL != nil {
                 Button {
                     Task { await store.updateSubscriptionProfile(store.activeProfile.id) }
                 } label: {
-                    Label("立即更新当前订阅", systemImage: "arrow.triangle.2.circlepath")
+                    Label("更新当前订阅", systemImage: "arrow.triangle.2.circlepath")
                 }
             }
 
             Button {
                 store.navigateToMore(.profiles)
             } label: {
-                Label("管理全部配置与订阅…", systemImage: "folder.badge.gearshape")
+                Label("配置列表…", systemImage: "folder.badge.gearshape")
             }
         } label: {
             HStack(spacing: 5) {
@@ -117,88 +150,289 @@ struct DashboardView: View {
             .padding(.vertical, 6)
             .background(Color(.tertiarySystemFill), in: Capsule())
         }
+        .accessibilityLabel("切换配置，当前为 \(store.activeProfile.name)")
     }
 
-    // MARK: - 1. Engine Status & Master Switch Card
-
-    private var engineHeaderCard: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(statusColor.opacity(0.16))
-                    .frame(width: 46, height: 46)
-                Image(systemName: store.isConnected ? "bolt.shield.fill" : "shield.slash")
-                    .font(.system(size: 21, weight: .semibold))
-                    .foregroundStyle(statusColor)
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
+    /// Surge 6.11 `SGUStartSwitch` collapsed capsule beside title:
+    /// "收起后，开关显示为标题旁的一枚胶囊，用于显示运行状态。点击它可以停止；未运行时点击即可启动。"
+    private var collapsedStatusCapsule: some View {
+        Button {
+            let generator = UIImpactFeedbackGenerator(style: .medium)
+            generator.impactOccurred()
+            Task { await store.toggleTunnel() }
+        } label: {
+            HStack(spacing: 6) {
+                if store.isBusy || store.isTransitioning {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
                     Circle()
                         .fill(statusColor)
                         .frame(width: 7, height: 7)
-                    Text(store.statusTitle)
-                        .font(.headline)
                 }
-
-                if store.isConnected, let snap = store.runtimeSnapshot {
-                    Text("在线 \(ByteFormatter.formatUptime(snap.uptimeSeconds)) · \(store.networkOptions.congestionController.uppercased()) · MTU \(store.networkOptions.mtu)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("Rust 用户态协议栈 · 点击右侧开关启动")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                Text(store.isConnected
+                     ? ByteFormatter.formatUptime(store.runtimeSnapshot?.uptimeSeconds ?? 0)
+                     : store.statusTitle)
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(store.isConnected ? .primary : .secondary)
             }
-
-            Spacer()
-
-            if store.isBusy || store.isTransitioning {
-                ProgressView()
-                    .padding(.trailing, 8)
-            } else {
-                Toggle(
-                    "启动 Concord",
-                    isOn: Binding(
-                        get: { store.isConnected },
-                        set: { _ in
-                            Task { await store.toggleTunnel() }
-                        }
-                    )
-                )
-                .labelsHidden()
-                .tint(.green)
-            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                store.isConnected ? Color.green.opacity(0.15) : Color(.tertiarySystemFill),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(store.isConnected ? Color.green.opacity(0.35) : Color.clear, lineWidth: 0.8)
+            )
         }
-        .padding(16)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .buttonStyle(.plain)
+        .accessibilityLabel(store.isConnected ? "Concord 运行中，轻点停止" : "Concord 已停止，轻点启动")
     }
 
-    // MARK: - 2. Outbound Mode Strip
+    // MARK: - Stopped State Intro (`SGUStartStoppedContent`)
 
-    private var outboundModeCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private var stoppedIntroCards: some View {
+        let enabledModules = store.modules.filter(\.enabled).count
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                introBadgeRow(
+                    icon: "arrow.triangle.branch",
+                    tint: .blue,
+                    title: "规则与策略组",
+                    subtitle: "当前配置「\(store.activeProfile.name)」· \(outboundTitle(store.networkOptions.routingMode))"
+                ) {
+                    store.selectedTab = .configure
+                }
+            }
+
+            HStack(spacing: 10) {
+                miniStoppedTile(
+                    icon: "lock.open.rotation",
+                    tint: .orange,
+                    title: "MitM & 抓包",
+                    value: store.caCertificate != nil ? (store.mitmSettings.enableMitm ? "已启用" : "CA 已就绪") : "待配置 CA"
+                ) {
+                    store.navigateToConfigure(.mitm)
+                }
+
+                miniStoppedTile(
+                    icon: "puzzlepiece.extension.fill",
+                    tint: .indigo,
+                    title: "Surge 模块",
+                    value: store.modules.isEmpty ? "点击安装" : "\(enabledModules)/\(store.modules.count) 启用"
+                ) {
+                    store.navigateToConfigure(.modules)
+                }
+
+                miniStoppedTile(
+                    icon: "terminal.fill",
+                    tint: .purple,
+                    title: "Tailscale · MCP",
+                    value: store.mcpSettings.enabled ? ":\(store.mcpSettings.port)" : "按需开启"
+                ) {
+                    store.navigateToMore(.mcp)
+                }
+            }
+        }
+    }
+
+    private func introBadgeRow(icon: String, tint: Color, title: String, subtitle: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(tint, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(14)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func miniStoppedTile(icon: String, tint: Color, title: String, value: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(value)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(11)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Modular Surge 6 Dashboard Cards
+
+    @ViewBuilder
+    private func dashboardCard(for kind: DashboardCardKind) -> some View {
+        switch kind {
+        case .activity:
+            activityThroughputCard
+        case .outboundPath:
+            outboundAndLatencyPathCard
+        case .policyLatency:
+            policyLatencyCard
+        case .meshAndMcp:
+            meshAndMcpCard
+        case .trafficUsage:
+            trafficSplitAndQuotaCard
+        case .events:
+            eventsAndWarningsCard
+        }
+    }
+
+    // Card 1: Live Throughput (`SGUDashboardThroughputChartView`) + Peak + 50 MB Memory
+    private var activityThroughputCard: some View {
+        let down = store.runtimeSnapshot?.traffic.down ?? 0
+        let up = store.runtimeSnapshot?.traffic.up ?? 0
+        let openConns = store.runtimeSnapshot?.openConnectionCount ?? 0
+
+        return VStack(alignment: .leading, spacing: 12) {
+            cardHeader(
+                icon: "bolt.fill",
+                tint: .blue,
+                title: "实时速率",
+                trailingText: store.isConnected ? "峰值 ↓ \(ByteFormatter.formatRate(store.peakDownRate))" : "未运行"
+            )
+
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.blue).frame(width: 7, height: 7)
+                        Text("下载")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(ByteFormatter.formatRate(down))
+                        .font(.title3.monospacedDigit().weight(.bold))
+                }
+
+                Spacer()
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.orange).frame(width: 7, height: 7)
+                        Text("上传")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(ByteFormatter.formatRate(up))
+                        .font(.title3.monospacedDigit().weight(.bold))
+                }
+
+                Spacer()
+
+                Button {
+                    store.navigateToUtilities(.connections)
+                } label: {
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text("活动连接")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 3) {
+                            Text("\(openConns)")
+                                .font(.title3.monospacedDigit().weight(.bold))
+                                .foregroundStyle(.primary)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+
+            TrafficSparklineView(
+                downSamples: store.downRateHistory,
+                upSamples: store.upRateHistory
+            )
+            .frame(height: 58)
+
+            Divider()
+
+            Button {
+                store.navigateToUtilities(.memoryStats)
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Label("扩展物理内存 (50 MB 上限)", systemImage: "memorychip")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(store.isConnected ? String(format: "%.2f / 50.0 MB ›", memoryMB) : "离线")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(store.isConnected ? memoryTint : .secondary)
+                    }
+                    ProgressView(value: store.isConnected ? memoryFraction : 0)
+                        .tint(memoryTint)
+                }
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    // Card 2: Outbound Mode + Surge 6 Latency Hop Path (`SGUDashboardLatencyPathView`)
+    private var outboundAndLatencyPathCard: some View {
+        let primaryGroup = store.primaryVisibleGroup
+        let activeNode = primaryGroup?.now ?? (store.networkOptions.routingMode == "direct" ? "DIRECT" : "自动选择")
+        let activeDelay = store.nodeDelays[activeNode]
+
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("出站模式")
+                Label("网络与出站路径", systemImage: "point.3.connected.trianglepath.dotted")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if let pg = store.proxyGroups,
-                   let first = pg.groups.first(where: { !$0.hidden }),
-                   let current = first.now {
+                if store.isConnected {
                     Button {
-                        store.selectedTab = .policy
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text("\(first.name): \(current)")
-                                .font(.caption.weight(.medium))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9, weight: .bold))
+                        Task {
+                            isProbingPath = true
+                            defer { isProbingPath = false }
+                            if let g = primaryGroup, let now = g.now {
+                                await store.testSingleProxyDelay(proxyName: now, testURL: g.testUrl)
+                            }
+                            await store.probeOutboundIP()
                         }
-                        .foregroundStyle(Color.accentColor)
+                    } label: {
+                        if isProbingPath {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Label("刷新链路", systemImage: "arrow.clockwise")
+                                .font(.caption2.weight(.semibold))
+                        }
                     }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.accentColor)
                 }
             }
 
@@ -212,339 +446,456 @@ struct DashboardView: View {
                 )
             ) {
                 Text("直接连接").tag("direct")
-                Text("规则判定").tag("rule")
+                Text("规则模式").tag("rule")
                 Text("全局代理").tag("global")
             }
             .pickerStyle(.segmented)
-        }
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
 
-    // MARK: - 3. Surge-Style Live Traffic Sparkline & 50 MB Memory Card
+            // Surge 6 `SGUDashboardLatencyPathView` 4-hop chain: Device -> TUN -> Policy -> Internet
+            HStack(spacing: 4) {
+                latencyHopNode(
+                    icon: "iphone",
+                    title: "本机",
+                    subtitle: ConcordStore.localWiFiIPv4Address() ?? "蜂窝/局域网",
+                    tint: .primary
+                )
 
-    private var trafficAndMemoryCard: some View {
-        let down = store.runtimeSnapshot?.traffic.down ?? 0
-        let up = store.runtimeSnapshot?.traffic.up ?? 0
-        let totalDown = store.runtimeSnapshot?.traffic.totalDown ?? 0
-        let totalUp = store.runtimeSnapshot?.traffic.totalUp ?? 0
-        let openConns = store.runtimeSnapshot?.openConnectionCount ?? 0
+                hopConnector
 
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        Circle().fill(Color.blue).frame(width: 7, height: 7)
-                        Text("下行")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Text(ByteFormatter.formatRate(down))
-                        .font(.title3.monospacedDigit().weight(.bold))
-                    Text("总计 \(ByteFormatter.formatBytes(totalDown))")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
+                latencyHopNode(
+                    icon: "shield.lefthalf.filled",
+                    title: "TUN 栈",
+                    subtitle: "\(store.networkOptions.congestionController.uppercased()) · \(store.networkOptions.mtu)",
+                    tint: store.isConnected ? .green : .secondary
+                )
 
-                Spacer()
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        Circle().fill(Color.teal).frame(width: 7, height: 7)
-                        Text("上行")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Text(ByteFormatter.formatRate(up))
-                        .font(.title3.monospacedDigit().weight(.bold))
-                    Text("总计 \(ByteFormatter.formatBytes(totalUp))")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
+                hopConnector
 
                 Button {
-                    store.requestsSubTab = .connections
-                    store.selectedTab = .requests
+                    store.selectedTab = .policy
                 } label: {
-                    VStack(alignment: .trailing, spacing: 2) {
-                        Text("活跃连接")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Text("\(openConns)")
-                            .font(.title3.monospacedDigit().weight(.bold))
-                            .foregroundStyle(.primary)
-                        Text("查看明细 ›")
-                            .font(.caption2)
-                            .foregroundStyle(Color.accentColor)
-                    }
+                    latencyHopNode(
+                        icon: "server.rack",
+                        title: activeNode,
+                        subtitle: delayBadgeString(activeDelay),
+                        tint: delayTint(activeDelay)
+                    )
+                }
+                .buttonStyle(.plain)
+
+                hopConnector
+
+                Button {
+                    store.navigateToUtilities(.diagnostics)
+                } label: {
+                    latencyHopNode(
+                        icon: "globe.asia.australia.fill",
+                        title: store.outboundIpProbe?.country ?? "出口 IP",
+                        subtitle: store.outboundIpProbe?.ip ?? (store.isConnected ? "轻点探测" : "未连接"),
+                        tint: .blue
+                    )
                 }
                 .buttonStyle(.plain)
             }
+            .padding(.top, 2)
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
 
-            TrafficSparklineView(
-                downSamples: store.downRateHistory,
-                upSamples: store.upRateHistory
-            )
-            .frame(height: 54)
+    private func latencyHopNode(icon: String, title: String, subtitle: String, tint: Color) -> some View {
+        VStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 28, height: 28)
+                .background(tint.opacity(0.12), in: Circle())
 
-            Divider()
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Label("扩展物理内存 (50 MB 上限)", systemImage: "memorychip")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text(store.isConnected ? String(format: "%.2f / 50.0 MB", memoryMB) : "离线")
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(store.isConnected ? memoryTint : .secondary)
+            Text(subtitle)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var hopConnector: some View {
+        Image(systemName: "chevron.right")
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(.tertiary)
+    }
+
+    // Card 3: Surge 6 `Policy Latency` (`Fastest` vs `Active Groups`)
+    private var policyLatencyCard: some View {
+        let fastestNodes = store.nodeDelays
+            .filter { $0.value > 0 && $0.key.uppercased() != "DIRECT" }
+            .sorted { $0.value < $1.value }
+            .prefix(4)
+
+        let groups = (store.proxyGroups?.groups ?? []).filter { !$0.hidden }.prefix(4)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("策略延迟", systemImage: "speedometer")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Picker("策略展示模式", selection: $policyCardShowFastest) {
+                    Text("最快节点").tag(true)
+                    Text("当前策略组").tag(false)
                 }
-                ProgressView(value: store.isConnected ? memoryFraction : 0)
-                    .tint(memoryTint)
+                .pickerStyle(.segmented)
+                .frame(width: 156)
+            }
+
+            if !store.isConnected {
+                Text("启动后显示已测速的最快代理节点与各策略组实时指向。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if policyCardShowFastest {
+                if fastestNodes.isEmpty {
+                    HStack {
+                        Text("尚无延迟测试结果")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            Task { await store.testAllVisibleGroups() }
+                        } label: {
+                            if store.isTestingAllGroups {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Text("测试全部")
+                                    .font(.caption.weight(.semibold))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                } else {
+                    ForEach(Array(fastestNodes), id: \.key) { item in
+                        HStack(spacing: 8) {
+                            let badge = NodeFlagHelper.badge(for: item.key)
+                            if !badge.isEmpty {
+                                Text(badge).font(.footnote)
+                            }
+                            Text(item.key)
+                                .font(.footnote.weight(.medium))
+                                .lineLimit(1)
+                            Spacer()
+                            Text("\(item.value) ms")
+                                .font(.caption.monospacedDigit().weight(.bold))
+                                .foregroundStyle(delayTint(item.value))
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            } else {
+                ForEach(Array(groups)) { g in
+                    Button {
+                        store.selectedTab = .policy
+                    } label: {
+                        HStack {
+                            Text(g.name)
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text(g.now ?? "自动")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            if let now = g.now, let ms = store.nodeDelays[now], ms > 0 {
+                                Text("\(ms) ms")
+                                    .font(.caption2.monospacedDigit().weight(.bold))
+                                    .foregroundStyle(delayTint(ms))
+                            }
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
         .padding(16)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
-    // MARK: - 4. Surge 2×2 Function Quick Tiles
-
-    private var quickFunctionGrid: some View {
-        let columns = [
-            GridItem(.flexible(), spacing: 12),
-            GridItem(.flexible(), spacing: 12)
-        ]
-        let enabledModules = store.modules.filter(\.enabled).count
+    // Card 4: Tailscale Mesh & AI Integration (MCP Server)
+    private var meshAndMcpCard: some View {
         let tsBrief = store.runtimeSnapshot?.tailscaleBrief
+        let mcpActive = store.runtimeSnapshot?.mcpListeningEndpoint != nil
 
-        return LazyVGrid(columns: columns, spacing: 12) {
-            // Tile 1: MitM
-            functionTile(
-                title: "MitM 解密",
-                subtitle: store.caCertificate != nil ? "CA 根证书已就绪" : "需生成根证书",
-                icon: "lock.open.rotation",
-                tint: .orange,
-                isOn: store.mitmSettings.enableMitm,
-                onToggle: { val in
-                    store.mitmSettings.enableMitm = val
-                    Task { await store.hotReloadTunnelIfConnected() }
-                },
-                onTap: {
-                    store.navigateToMore(.mitm)
-                }
-            )
-
-            // Tile 2: Surge Modules
-            actionTile(
-                title: "模块覆写",
-                subtitle: store.modules.isEmpty ? "点击导入 .sgmodule" : "\(enabledModules) / \(store.modules.count) 已启用",
-                badge: enabledModules > 0 ? "ON" : "—",
-                icon: "puzzlepiece.extension.fill",
-                tint: .indigo,
-                active: enabledModules > 0
-            ) {
-                store.navigateToMore(.modules)
-            }
-
-            // Tile 3: HTTP Capture
-            functionTile(
-                title: "HTTP 抓包",
-                subtitle: store.mitmSettings.enableCapture ? "正在记录解密流量" : "按需开启调试重写",
-                icon: "waveform.badge.magnifyingglass",
-                tint: .purple,
-                isOn: store.mitmSettings.enableCapture,
-                onToggle: { val in
-                    store.mitmSettings.enableCapture = val
-                    if val { store.mitmSettings.enableMitm = true }
-                    Task { await store.hotReloadTunnelIfConnected() }
-                },
-                onTap: {
-                    store.requestsSubTab = .captures
-                    store.selectedTab = .requests
-                }
-            )
-
-            // Tile 4: Tailscale & MCP
-            actionTile(
-                title: "Tailscale · MCP",
-                subtitle: tailscaleAndMcpSubtitle(tsBrief: tsBrief),
-                badge: (store.tailscaleSettings.enabled || store.mcpSettings.enabled) ? "ACTIVE" : "OFF",
-                icon: "point.3.filled.connected.trianglepath.dotted",
+        return VStack(alignment: .leading, spacing: 10) {
+            cardHeader(
+                icon: "network",
                 tint: .teal,
-                active: store.tailscaleSettings.enabled || store.mcpSettings.enabled
-            ) {
-                store.navigateToMore(.tailscale)
+                title: "私有组网与 AI 集成",
+                trailingText: store.mcpSettings.enabled ? "MCP :\(store.mcpSettings.port)" : "按需开启"
+            )
+
+            HStack(spacing: 10) {
+                Button {
+                    store.navigateToConfigure(.tailscale)
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Image(systemName: "point.3.filled.connected.trianglepath.dotted")
+                                .foregroundStyle(store.tailscaleSettings.enabled ? .teal : .secondary)
+                            Text("Tailscale")
+                                .font(.footnote.weight(.semibold))
+                            Spacer()
+                            Circle()
+                                .fill(store.tailscaleSettings.enabled ? Color.teal : Color.secondary.opacity(0.3))
+                                .frame(width: 7, height: 7)
+                        }
+                        Text(store.tailscaleSettings.enabled
+                             ? (tsBrief?.ipv4 ?? "状态: \(tsBrief?.state ?? "待机")")
+                             : "未开启 (0 MB 占用)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if let brief = tsBrief, store.tailscaleSettings.enabled {
+                            Text("\(brief.onlinePeers) 台在线 / 共 \(brief.totalPeers) 台")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(11)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    store.navigateToMore(.mcp)
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Image(systemName: "terminal.fill")
+                                .foregroundStyle(store.mcpSettings.enabled ? .purple : .secondary)
+                            Text("MCP 服务器")
+                                .font(.footnote.weight(.semibold))
+                            Spacer()
+                            Circle()
+                                .fill((store.isConnected ? mcpActive : store.mcpSettings.enabled) ? Color.green : Color.secondary.opacity(0.3))
+                                .frame(width: 7, height: 7)
+                        }
+                        Text(store.mcpSettings.enabled ? "/v1/mcp · 28 工具" : "已关闭")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if store.isConnected {
+                            Text("已响应 \(store.runtimeSnapshot?.mcpCallCount ?? 0) 次调用")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(11)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                }
+                .buttonStyle(.plain)
             }
         }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
-    private func tailscaleAndMcpSubtitle(tsBrief: TailscaleRuntimeBrief?) -> String {
-        var parts: [String] = []
-        if store.tailscaleSettings.enabled {
-            if let ip = tsBrief?.ipv4, !ip.isEmpty {
-                parts.append(ip)
-            } else {
-                parts.append("TS \(tsBrief?.state ?? "待机")")
+    // Card 5: Surge 6 `Usage` Split Bar (`SGUDashboardSplitBarView`) & Subscription Quota
+    private var trafficSplitAndQuotaCard: some View {
+        let totalDown = store.runtimeSnapshot?.traffic.totalDown ?? 0
+        let totalUp = store.runtimeSnapshot?.traffic.totalUp ?? 0
+        let sessionSum = max(1, totalDown + totalUp)
+        let downRatio = Double(totalDown) / Double(sessionSum)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            cardHeader(
+                icon: "chart.bar.fill",
+                tint: .indigo,
+                title: "流量用量",
+                trailingText: "本次合计 \(ByteFormatter.formatBytes(totalDown + totalUp))"
+            )
+
+            GeometryReader { geo in
+                let w = max(0, geo.size.width)
+                let downW = totalDown + totalUp == 0 ? w * 0.5 : max(8, min(w - 8, w * downRatio))
+                HStack(spacing: 3) {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(Color.blue)
+                        .frame(width: max(4, downW - 1.5), height: 8)
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(Color.orange)
+                        .frame(maxWidth: .infinity, minHeight: 8, maxHeight: 8)
+                }
             }
-        }
-        if store.mcpSettings.enabled {
-            parts.append("MCP :\(store.mcpSettings.port)")
-        }
-        return parts.isEmpty ? "组网与远端 Agent 控制" : parts.joined(separator: " · ")
-    }
+            .frame(height: 8)
 
-    private func functionTile(
-        title: String,
-        subtitle: String,
-        icon: String,
-        tint: Color,
-        isOn: Bool,
-        onToggle: @escaping (Bool) -> Void,
-        onTap: @escaping () -> Void
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Image(systemName: icon)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(isOn ? .white : tint)
-                    .frame(width: 32, height: 32)
-                    .background(isOn ? tint : tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-
+                Label("下载 \(ByteFormatter.formatBytes(totalDown))", systemImage: "arrow.down.circle.fill")
+                    .foregroundStyle(.blue)
                 Spacer()
-
-                Toggle(
-                    title,
-                    isOn: Binding(get: { isOn }, set: { onToggle($0) })
-                )
-                .labelsHidden()
-                .scaleEffect(0.86)
+                Label("上传 \(ByteFormatter.formatBytes(totalUp))", systemImage: "arrow.up.circle.fill")
+                    .foregroundStyle(.orange)
             }
+            .font(.caption.monospacedDigit())
 
-            Button(action: onTap) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        Text(title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    Text(subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(13)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    private func actionTile(
-        title: String,
-        subtitle: String,
-        badge: String,
-        icon: String,
-        tint: Color,
-        active: Bool,
-        onTap: @escaping () -> Void
-    ) -> some View {
-        Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 10) {
+            if let quota = store.activeProfile.quota {
+                Divider()
                 HStack {
-                    Image(systemName: icon)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(active ? .white : tint)
-                        .frame(width: 32, height: 32)
-                        .background(active ? tint : tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-
-                    Spacer()
-
-                    Text(badge)
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background((active ? tint : Color.secondary).opacity(0.14), in: Capsule())
-                        .foregroundStyle(active ? tint : .secondary)
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
-                        Text(title)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    Text(subtitle)
-                        .font(.caption2.monospacedDigit())
+                    Text("订阅套餐余量")
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    Spacer()
+                    if let exp = quota.expireUnix, exp > 0 {
+                        Text("至 \(Date(timeIntervalSince1970: TimeInterval(exp)).formatted(date: .abbreviated, time: .omitted))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
+                ProgressView(value: quota.usageFraction)
+                    .tint(quota.usageFraction > 0.85 ? .orange : .accentColor)
+                HStack {
+                    Text("已用 \(ByteFormatter.formatBytes(quota.usedBytes))")
+                    Spacer()
+                    Text("剩余 \(ByteFormatter.formatBytes(quota.remainingBytes)) / \(ByteFormatter.formatBytes(quota.totalBytes))")
+                        .fontWeight(.medium)
+                }
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
             }
-            .padding(13)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
-    // MARK: - Quota & Warnings Cards
+    // Card 6: Surge 6 `Events` (`SGUEventRowView`)
+    private var eventsAndWarningsCard: some View {
+        let warnings = store.runtimeSnapshot?.warnings ?? []
+        let recentWarnLogs = (store.runtimeSnapshot?.recentLogs ?? [])
+            .filter { entry in
+                let lv = entry.level.lowercased()
+                if eventLevelFilter == "error" { return lv == "error" }
+                if eventLevelFilter == "warn" { return lv == "warning" || lv == "warn" || lv == "error" }
+                return lv == "warning" || lv == "warn" || lv == "error" || lv == "info"
+            }
+            .suffix(3)
+            .reversed()
 
-    private func quotaCard(_ quota: SubscriptionQuota) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("订阅套餐流量", systemImage: "chart.bar.fill")
+                Label("事件与告警", systemImage: "bell.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if let exp = quota.expireUnix, exp > 0 {
-                    Text("至 \(Date(timeIntervalSince1970: TimeInterval(exp)).formatted(date: .abbreviated, time: .omitted))")
-                        .font(.caption2)
+                Picker("事件过滤", selection: $eventLevelFilter) {
+                    Text("全部").tag("all")
+                    Text("告警").tag("warn")
+                    Text("错误").tag("error")
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 138)
+            }
+
+            if warnings.isEmpty && recentWarnLogs.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text(store.isConnected ? "内核运行平稳，暂无配置告警" : "启动后在此实时汇总内核事件与配置告警")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-            }
-            ProgressView(value: quota.usageFraction)
-            HStack {
-                Text("已用 \(ByteFormatter.formatBytes(quota.usedBytes))")
-                Spacer()
-                Text("剩余 \(ByteFormatter.formatBytes(quota.remainingBytes)) / \(ByteFormatter.formatBytes(quota.totalBytes))")
-                    .fontWeight(.medium)
-            }
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(.secondary)
-        }
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    private func warningsCard(_ warnings: [ConcordWarning]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("内核配置告警 (\(warnings.count))", systemImage: "exclamationmark.triangle.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.orange)
-
-            ForEach(warnings.prefix(6)) { warn in
-                VStack(alignment: .leading, spacing: 2) {
-                    if !warn.path.isEmpty {
-                        Text(warn.path)
-                            .font(.caption2.monospaced().weight(.semibold))
-                            .foregroundStyle(.secondary)
+                .padding(.vertical, 2)
+            } else {
+                ForEach(warnings.prefix(3)) { warn in
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 1) {
+                            if !warn.path.isEmpty {
+                                Text(warn.path)
+                                    .font(.caption2.monospaced().weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(warn.message)
+                                .font(.caption)
+                        }
                     }
-                    Text(warn.message)
-                        .font(.caption)
-                        .foregroundStyle(.primary)
+                }
+
+                ForEach(Array(recentWarnLogs)) { log in
+                    HStack(alignment: .top, spacing: 8) {
+                        Circle()
+                            .fill(log.level.lowercased() == "error" ? Color.red : (log.level.lowercased().hasPrefix("warn") ? Color.orange : Color.blue))
+                            .frame(width: 6, height: 6)
+                            .padding(.top, 5)
+                        Text(log.text)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private var customizeFooterButton: some View {
+        Button {
+            showCustomizeSheet = true
+        } label: {
+            Text("自定义首页 ›")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.vertical, 6)
+        }
+    }
+
+    private func cardHeader(icon: String, tint: Color, title: String, trailingText: String) -> some View {
+        HStack {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Text(trailingText)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func outboundTitle(_ mode: String) -> String {
+        switch mode {
+        case "direct": return "直接连接"
+        case "global": return "全局代理"
+        default: return "规则模式"
+        }
+    }
+
+    private func delayBadgeString(_ val: Int?) -> String {
+        guard let val else { return store.isConnected ? "待测速" : "离线" }
+        return val > 0 ? "\(val) ms" : "超时"
+    }
+
+    private func delayTint(_ val: Int?) -> Color {
+        guard let val else { return .secondary }
+        if val <= 0 { return .red }
+        return val < 180 ? .green : (val < 450 ? .orange : .red)
     }
 
     private var statusColor: Color {
@@ -555,6 +906,196 @@ struct DashboardView: View {
         }
     }
 }
+
+// MARK: - Surge 6 Tactile Slide-to-Start / Slide-to-Stop Bar (`SGUStartSlider`)
+
+struct SlideToStartSwitchCard: View {
+    @EnvironmentObject private var store: ConcordStore
+    @State private var dragOffset: CGFloat = 0
+
+    private let trackHeight: CGFloat = 56
+    private let thumbSize: CGFloat = 48
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill((store.isConnected ? Color.green : Color.accentColor).opacity(0.15))
+                        .frame(width: 42, height: 42)
+                    Image(systemName: store.isConnected ? "bolt.shield.fill" : "shield.lefthalf.filled")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(store.isConnected ? .green : Color.accentColor)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(store.isConnected ? "Concord 引擎运行中" : "欢迎使用 Concord")
+                        .font(.headline)
+                    Text(store.isConnected
+                         ? "在线 \(ByteFormatter.formatUptime(store.runtimeSnapshot?.uptimeSeconds ?? 0)) · \(store.networkOptions.congestionController.uppercased()) 用户态协议栈"
+                         : "纯 Rust 用户态协议栈 · 支持 Surge 模块、Tailscale 与 MCP")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+            }
+
+            GeometryReader { geo in
+                let maxTravel = max(1, geo.size.width - thumbSize - 8)
+                let progress = min(1.0, max(0.0, dragOffset / maxTravel))
+
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(store.isConnected ? Color.red.opacity(0.12) : Color.accentColor.opacity(0.12))
+
+                    Capsule(style: .continuous)
+                        .fill((store.isConnected ? Color.red : Color.green).opacity(0.22))
+                        .frame(width: thumbSize + 8 + dragOffset)
+
+                    HStack {
+                        Spacer()
+                        if store.isBusy || store.isTransitioning {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text(store.statusTitle)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            HStack(spacing: 6) {
+                                Text(store.isConnected ? "滑动以停止" : "滑动以启动")
+                                    .font(.subheadline.weight(.semibold))
+                                Image(systemName: "chevron.right.2")
+                                    .font(.caption.weight(.bold))
+                            }
+                            .foregroundStyle((store.isConnected ? Color.red : Color.accentColor).opacity(1.0 - progress * 0.7))
+                        }
+                        Spacer()
+                    }
+
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: store.isConnected
+                                    ? [Color.red, Color.orange]
+                                    : [Color.accentColor, Color.teal],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: thumbSize, height: thumbSize)
+                        .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
+                        .overlay {
+                            Image(systemName: store.isConnected ? "stop.fill" : "power")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                        .offset(x: 4 + dragOffset)
+                        .gesture(
+                            DragGesture(minimumDistance: 4)
+                                .onChanged { val in
+                                    guard !store.isBusy && !store.isTransitioning else { return }
+                                    dragOffset = min(maxTravel, max(0, val.translation.width))
+                                }
+                                .onEnded { val in
+                                    guard !store.isBusy && !store.isTransitioning else {
+                                        dragOffset = 0
+                                        return
+                                    }
+                                    if val.translation.width > maxTravel * 0.62 {
+                                        let gen = UIImpactFeedbackGenerator(style: .medium)
+                                        gen.impactOccurred()
+                                        withAnimation(.snappy(duration: 0.2)) {
+                                            dragOffset = maxTravel
+                                        }
+                                        Task {
+                                            await store.toggleTunnel()
+                                            withAnimation(.snappy(duration: 0.25)) {
+                                                dragOffset = 0
+                                            }
+                                        }
+                                    } else {
+                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                                            dragOffset = 0
+                                        }
+                                    }
+                                }
+                        )
+                }
+            }
+            .frame(height: trackHeight)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(store.isConnected ? "停止 Concord 引擎" : "启动 Concord 引擎")
+            .accessibilityHint("轻点两次即可直接切换隧道开关")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction {
+                Task { await store.toggleTunnel() }
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+}
+
+// MARK: - Surge 6 `Customize Home` Sheet (`SGUDashboardArrangementViewController`)
+
+struct CustomizeHomeSheet: View {
+    @EnvironmentObject private var store: ConcordStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("启动开关样式", selection: Binding(
+                        get: { store.homeSettings.switchStyle },
+                        set: { style in
+                            store.homeSettings.switchStyle = style
+                            store.saveState()
+                        }
+                    )) {
+                        ForEach(StartSwitchStyle.allCases) { item in
+                            Text(item.title).tag(item)
+                        }
+                    }
+                } header: {
+                    Text("启动开关")
+                } footer: {
+                    Text("收起后，开关显示为首页标题旁的一枚状态胶囊；点击胶囊即可随时启动或停止引擎。")
+                }
+
+                Section("仪表盘卡片显示") {
+                    ForEach(DashboardCardKind.allCases) { card in
+                        let isShown = !store.homeSettings.hiddenCards.contains(card)
+                        Toggle(isOn: Binding(
+                            get: { isShown },
+                            set: { store.toggleDashboardCard(card, visible: $0) }
+                        )) {
+                            Label(card.title, systemImage: card.iconName)
+                        }
+                    }
+                }
+
+                Section {
+                    Button("恢复默认首页布局") {
+                        store.restoreDefaultDashboardCards()
+                    }
+                }
+            }
+            .navigationTitle("自定义首页")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+// MARK: - Dual-Line Throughput Sparkline (`SGUDashboardThroughputChartView`)
 
 struct TrafficSparklineView: View {
     let downSamples: [Int64]
@@ -568,17 +1109,20 @@ struct TrafficSparklineView: View {
                 Double(upSamples.max() ?? 0)
             )
 
-            // Subtle baseline grid lines
-            for frac in [0.25, 0.65, 1.0] {
+            for frac in [0.25, 0.62, 1.0] {
                 let y = size.height * frac
                 var grid = Path()
                 grid.move(to: CGPoint(x: 0, y: y))
                 grid.addLine(to: CGPoint(x: size.width, y: y))
-                context.stroke(grid, with: .color(.secondary.opacity(0.12)), lineWidth: 0.6)
+                context.stroke(
+                    grid,
+                    with: .color(.secondary.opacity(0.14)),
+                    style: StrokeStyle(lineWidth: 0.6, dash: [3, 3])
+                )
             }
 
-            drawSeries(samples: upSamples, maxVal: maxVal, size: size, color: .teal, fillOpacity: 0.08, in: &context)
-            drawSeries(samples: downSamples, maxVal: maxVal, size: size, color: .blue, fillOpacity: 0.14, in: &context)
+            drawSeries(samples: upSamples, maxVal: maxVal, size: size, color: .orange, fillOpacity: 0.09, in: &context)
+            drawSeries(samples: downSamples, maxVal: maxVal, size: size, color: .blue, fillOpacity: 0.16, in: &context)
         }
     }
 

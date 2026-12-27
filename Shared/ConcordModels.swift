@@ -1,5 +1,133 @@
 import Foundation
 
+// MARK: - Surge 6 Style UI & Home Preferences
+
+enum StartSwitchStyle: String, Codable, CaseIterable, Identifiable {
+    case collapsesWhenRunning = "collapses"
+    case alwaysExpanded = "expanded"
+    case alwaysCollapsed = "collapsed"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .collapsesWhenRunning: return "运行后收起为顶部胶囊"
+        case .alwaysExpanded: return "始终展开滑动开关"
+        case .alwaysCollapsed: return "始终收起为顶部胶囊"
+        }
+    }
+}
+
+enum AppAppearanceMode: String, Codable, CaseIterable, Identifiable {
+    case system = "system"
+    case light = "light"
+    case dark = "dark"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "始终浅色"
+        case .dark: return "始终深色"
+        }
+    }
+}
+
+enum PolicyDisplayMode: String, Codable, CaseIterable, Identifiable {
+    case compactCards = "compact"
+    case fullCards = "full"
+    case list = "list"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .compactCards: return "双列卡片"
+        case .fullCards: return "大尺寸卡片"
+        case .list: return "列表视图"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .compactCards: return "square.grid.2x2"
+        case .fullCards: return "rectangle.stack"
+        case .list: return "list.bullet"
+        }
+    }
+}
+
+enum DashboardCardKind: String, Codable, CaseIterable, Identifiable {
+    case activity = "activity"
+    case outboundPath = "outbound_path"
+    case policyLatency = "policy_latency"
+    case meshAndMcp = "mesh_mcp"
+    case trafficUsage = "traffic_usage"
+    case events = "events"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .activity: return "实时速率与扩展内存"
+        case .outboundPath: return "出站模式与延迟链路"
+        case .policyLatency: return "策略延迟排行"
+        case .meshAndMcp: return "Tailscale 组网与 MCP"
+        case .trafficUsage: return "流量分流与套餐余量"
+        case .events: return "事件与配置告警"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .activity: return "bolt.fill"
+        case .outboundPath: return "point.3.connected.trianglepath.dotted"
+        case .policyLatency: return "speedometer"
+        case .meshAndMcp: return "network"
+        case .trafficUsage: return "chart.bar.fill"
+        case .events: return "bell.fill"
+        }
+    }
+}
+
+enum NodeFlagHelper {
+    private static let rules: [(keywords: [String], badge: String)] = [
+        (["direct", "直连"], "🟢"),
+        (["reject", "drop", "拦截", "拒绝"], "⛔"),
+        (["hk", "hong kong", "hongkong", "香港", "沪港", "深港", "广港", "hkt", "hkg"], "🇭🇰"),
+        (["tw", "taiwan", "taipei", "台湾", "台北", "新北", "彰化", "hinet", "tpe"], "🇹🇼"),
+        (["jp", "japan", "tokyo", "osaka", "日本", "东京", "大阪", "nrt", "kix"], "🇯🇵"),
+        (["sg", "singapore", "新加坡", "狮城", "sin"], "🇸🇬"),
+        (["us", "usa", "united states", "america", "美国", "洛杉矶", "圣何塞", "西雅图", "硅谷", "lax", "sjc"], "🇺🇸"),
+        (["kr", "korea", "seoul", "韩国", "首尔", "春川", "icn"], "🇰🇷"),
+        (["de", "germany", "frankfurt", "德国", "法兰克福", "fra"], "🇩🇪"),
+        (["uk", "gb", "britain", "london", "英国", "伦敦", "lhr"], "🇬🇧"),
+        (["nl", "netherlands", "amsterdam", "荷兰", "阿姆斯特丹", "ams"], "🇳🇱"),
+        (["fr", "france", "paris", "法国", "巴黎"], "🇫🇷"),
+        (["au", "australia", "sydney", "澳大利亚", "澳洲", "悉尼"], "🇦🇺"),
+        (["ca", "canada", "toronto", "加拿大", "多伦多", "温哥华"], "🇨🇦"),
+        (["in", "india", "mumbai", "印度", "孟买"], "🇮🇳"),
+        (["tr", "turkey", "土耳其", "伊斯坦布尔"], "🇹🇷"),
+        (["ru", "russia", "moscow", "俄罗斯", "莫斯科"], "🇷🇺"),
+        (["is", "iceland", "冰岛", "雷克雅未克"], "🇮🇸"),
+        (["tailscale", "tsnet"], "🕸️")
+    ]
+
+    static func badge(for name: String) -> String {
+        let lower = name.lowercased()
+        // If the node name already starts with a regional flag emoji, avoid duplicating it.
+        if let firstScalar = name.unicodeScalars.first,
+           (0x1F1E6...0x1F1FF).contains(firstScalar.value) {
+            return ""
+        }
+        for entry in rules where entry.keywords.contains(where: { lower.contains($0) }) {
+            return entry.badge
+        }
+        return "🌐"
+    }
+}
+
 // MARK: - Local App Configuration Models
 
 struct SubscriptionQuota: Codable, Equatable {
@@ -108,6 +236,7 @@ struct ManagedMitmSettings: Codable, Equatable {
     var enableH2: Bool = true
     var skipServerCertVerify: Bool = false
     var enableCapture: Bool = false
+    var hideAppleRequests: Bool = true
     var hostnames: [String] = []
     var caFingerprint: String = ""
 }
@@ -144,6 +273,17 @@ struct TunnelNetworkOptions: Codable, Equatable {
     var enableIPv6: Bool = false
     var delayTestURL: String = "https://www.gstatic.com/generate_204"
     var delayTestTimeoutMs: Int = 5000
+}
+
+struct HomeAppearanceSettings: Codable, Equatable {
+    var switchStyle: StartSwitchStyle = .collapsesWhenRunning
+    var appearanceMode: AppAppearanceMode = .system
+    var policyDisplayMode: PolicyDisplayMode = .compactCards
+    var hiddenCards: [DashboardCardKind] = []
+
+    var visibleCards: [DashboardCardKind] {
+        DashboardCardKind.allCases.filter { !hiddenCards.contains($0) }
+    }
 }
 
 // MARK: - Concord Core JSON-RPC 2.0 DTOs (matching schema/api.json)
@@ -272,12 +412,22 @@ struct ConcordConnectionItem: Codable, Identifiable, Equatable {
     var upload: Int64
     var download: Int64
 
-    var displayTarget: String {
-        let targetHost = (sniffHost?.isEmpty == false ? sniffHost : nil)
+    var displayHost: String {
+        (sniffHost?.isEmpty == false ? sniffHost : nil)
             ?? (host?.isEmpty == false ? host : nil)
             ?? destinationIp
             ?? "unknown"
-        return "\(targetHost):\(destinationPort)"
+    }
+
+    var displayTarget: String {
+        "\(displayHost):\(destinationPort)"
+    }
+
+    var isAppleDomain: Bool {
+        let h = displayHost.lowercased()
+        return h.hasSuffix(".apple.com") || h == "apple.com"
+            || h.hasSuffix(".icloud.com") || h == "icloud.com"
+            || h.hasSuffix(".mzstatic.com")
     }
 }
 
@@ -298,6 +448,170 @@ struct ConcordLogEntry: Codable, Identifiable, Equatable {
     let level: String
     let time: Int64
     let text: String
+}
+
+// MARK: - Rules, DNS Query, Outbound IP Probe & Core Stats DTOs
+
+struct ConcordRuleEntry: Codable, Identifiable, Equatable {
+    var id: String { "\(type)|\(payload)|\(target)" }
+    let type: String
+    let payload: String
+    let target: String
+}
+
+struct ConcordRuleList: Codable, Equatable {
+    let rules: [ConcordRuleEntry]
+}
+
+struct ConcordDnsRecord: Codable, Identifiable, Equatable {
+    var id: String { "\(name)|\(rtype)|\(data)" }
+    let name: String
+    let rtype: UInt16
+    let ttl: UInt32
+    let data: String
+
+    var recordTypeName: String {
+        switch rtype {
+        case 1: return "A"
+        case 5: return "CNAME"
+        case 16: return "TXT"
+        case 28: return "AAAA"
+        case 65: return "HTTPS"
+        default: return "TYPE\(rtype)"
+        }
+    }
+}
+
+struct ConcordDnsQueryResult: Codable, Equatable {
+    let rcode: UInt16
+    let truncated: Bool
+    let authenticData: Bool
+    let answers: [ConcordDnsRecord]
+    let authorities: [ConcordDnsRecord]
+}
+
+struct ConcordOutboundIpRaw: Codable, Equatable {
+    let url: String
+    let body: String
+    let delay: Int64
+    let chains: [String]
+    let error: String?
+}
+
+struct ConcordOutboundIpSummary: Equatable {
+    var ip: String
+    var country: String?
+    var org: String?
+    var delayMs: Int64
+    var chains: [String]
+    var error: String?
+
+    static func parse(from raw: ConcordOutboundIpRaw) -> ConcordOutboundIpSummary {
+        if let err = raw.error, !err.isEmpty {
+            return ConcordOutboundIpSummary(ip: "探测失败", country: nil, org: nil, delayMs: raw.delay, chains: raw.chains, error: err)
+        }
+        let trimmed = raw.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let data = trimmed.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let ip = (obj["ip"] as? String) ?? (obj["query"] as? String) ?? trimmed
+            let country = (obj["country"] as? String) ?? (obj["country_code"] as? String)
+            var orgParts: [String] = []
+            if let asn = obj["asn"] {
+                let s = String(describing: asn)
+                orgParts.append(s.uppercased().hasPrefix("AS") ? s : "AS\(s)")
+            }
+            if let orgName = (obj["organization"] as? String) ?? (obj["org"] as? String) ?? (obj["isp"] as? String), !orgName.isEmpty {
+                orgParts.append(orgName)
+            }
+            let org = orgParts.isEmpty ? nil : orgParts.joined(separator: " ")
+            return ConcordOutboundIpSummary(ip: ip, country: country, org: org, delayMs: raw.delay, chains: raw.chains, error: nil)
+        }
+        // Fallback for Cloudflare /cdn-cgi/trace key=value format
+        var kv: [String: String] = [:]
+        for line in trimmed.split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 {
+                kv[String(parts[0])] = String(parts[1])
+            }
+        }
+        if let cfIP = kv["ip"] {
+            return ConcordOutboundIpSummary(
+                ip: cfIP,
+                country: kv["loc"],
+                org: kv["colo"].map { "Cloudflare \($0)" },
+                delayMs: raw.delay,
+                chains: raw.chains,
+                error: nil
+            )
+        }
+        let fallbackIP = String(trimmed.prefix(64))
+        return ConcordOutboundIpSummary(ip: fallbackIP.isEmpty ? "未知" : fallbackIP, country: nil, org: nil, delayMs: raw.delay, chains: raw.chains, error: nil)
+    }
+}
+
+struct ConcordCoreStatsBreakdown: Equatable {
+    var rssBytes: UInt64 = 0
+    var physicalFootprintBytes: UInt64 = 0
+    var ruleCount: Int = 0
+    var ruleTableBytes: UInt64 = 0
+    var dnsCacheEntries: Int = 0
+    var dnsCacheBytes: UInt64 = 0
+    var openTCP: Int = 0
+    var udpFlows: Int = 0
+    var quickJsBytes: UInt64 = 0
+    var tailscaleGoBytes: UInt64 = 0
+    var sharedIdleBytes: UInt64 = 0
+    var rawPrettyJSON: String = "{}"
+
+    static func parse(from data: Data) -> ConcordCoreStatsBreakdown {
+        var out = ConcordCoreStatsBreakdown()
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return out
+        }
+        if let pretty = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys]),
+           let str = String(data: pretty, encoding: .utf8) {
+            out.rawPrettyJSON = str
+        }
+        out.rssBytes = (root["rss"] as? NSNumber)?.uint64Value ?? 0
+        out.sharedIdleBytes = (root["sharedIdleBytes"] as? NSNumber)?.uint64Value ?? 0
+        if let proc = root["process"] as? [String: Any] {
+            out.physicalFootprintBytes = (proc["physicalFootprintBytes"] as? NSNumber)?.uint64Value ?? 0
+        }
+        if let rules = root["rules"] as? [String: Any] {
+            out.ruleCount = (rules["mainCount"] as? NSNumber)?.intValue ?? 0
+            out.ruleTableBytes = (rules["mainTableBytes"] as? NSNumber)?.uint64Value ?? 0
+        }
+        if let dns = root["dns"] as? [String: Any] {
+            out.dnsCacheEntries = (dns["cacheEntries"] as? NSNumber)?.intValue ?? 0
+            out.dnsCacheBytes = (dns["cacheStorageEstimatedBytes"] as? NSNumber)?.uint64Value ?? 0
+        }
+        if let conns = root["connections"] as? [String: Any] {
+            out.openTCP = (conns["open"] as? NSNumber)?.intValue ?? 0
+            out.udpFlows = (conns["udpFlows"] as? NSNumber)?.intValue ?? 0
+        }
+        if let scripts = root["scripts"] as? [String: Any],
+           let qjs = scripts["quickJsBytes"] as? [String: Any] {
+            out.quickJsBytes = (qjs["used"] as? NSNumber)?.uint64Value ?? 0
+        }
+        if let ts = root["tailscale"] as? [String: Any] {
+            out.tailscaleGoBytes = (ts["goBytes"] as? NSNumber)?.uint64Value ?? 0
+        }
+        return out
+    }
+}
+
+struct DiagnosticStepResult: Identifiable, Equatable {
+    enum State: Equatable {
+        case running
+        case ok
+        case warning
+        case failed
+    }
+    let id: String
+    var title: String
+    var detail: String
+    var latencyText: String?
+    var state: State
 }
 
 // MARK: - Tailscale / Mesh DTOs (matching schema/api.json)
@@ -479,6 +793,13 @@ struct ConcordMitmExchangeSummary: Codable, Identifiable, Equatable {
         case contentType = "content-type"
         case actionKinds = "action-kinds"
     }
+
+    var isAppleDomain: Bool {
+        let h = host.lowercased()
+        return h.hasSuffix(".apple.com") || h == "apple.com"
+            || h.hasSuffix(".icloud.com") || h == "icloud.com"
+            || h.hasSuffix(".mzstatic.com")
+    }
 }
 
 struct ConcordMitmQueryAnswer: Codable, Equatable {
@@ -530,8 +851,12 @@ struct ConcordMitmBody: Codable, Equatable {
     let truncated: Bool?
     let encoding: String?
 
+    var decodedData: Data? {
+        Data(base64Encoded: data)
+    }
+
     var previewText: String {
-        guard let raw = Data(base64Encoded: data) else { return "<无法解码 Base64>" }
+        guard let raw = decodedData else { return "<无法解码 Base64>" }
         if raw.isEmpty { return "<空内容>" }
         if let text = String(data: raw.prefix(65536), encoding: .utf8) {
             return text
@@ -542,14 +867,6 @@ struct ConcordMitmBody: Codable, Equatable {
 
 struct ConcordMitmBodyResult: Codable {
     let result: ConcordMitmBody?
-}
-
-struct ConcordOutboundIpResult: Codable, Equatable {
-    let ipv4: String?
-    let ipv6: String?
-    let country: String?
-    let asn: String?
-    let org: String?
 }
 
 struct AnyCodableValue: Codable, Equatable {

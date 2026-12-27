@@ -29,34 +29,53 @@ enum ByteFormatter {
     }
 }
 
-/// Surge 6-inspired 4-tab layout: 首页 (Home) · 策略 (Policy) · 请求 (Requests) · 更多 (More)
+/// Authentic Surge 6.11 5-Tab Bar (`SGUTabBarController`):
+/// 1. 首页 (`SGUStartV6ViewController`)
+/// 2. 配置 (`SGUConfigureRootViewController`)
+/// 3. 策略 (`SGUProxySelectViewController`)
+/// 4. 工具 (`SGUUtilitiesRootViewController`)
+/// 5. 更多 (`SGUMoreViewController`)
 struct RootTabView: View {
     @EnvironmentObject private var store: ConcordStore
+
+    private var preferredScheme: ColorScheme? {
+        switch store.homeSettings.appearanceMode {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
             TabView(selection: $store.selectedTab) {
                 DashboardView()
                     .tabItem {
-                        Label("首页", systemImage: "gauge.with.dots.needle.33percent")
+                        Label("首页", systemImage: "gauge.with.dots.needle.67percent")
                     }
                     .tag(ConcordTab.home)
 
+                ConfigureView()
+                    .tabItem {
+                        Label("配置", systemImage: "slider.horizontal.3")
+                    }
+                    .tag(ConcordTab.configure)
+
                 ProxiesView()
                     .tabItem {
-                        Label("策略", systemImage: "arrow.triangle.branch")
+                        Label("策略", systemImage: "point.3.connected.trianglepath.dotted")
                     }
                     .tag(ConcordTab.policy)
 
                 ActivityView()
                     .tabItem {
-                        Label("请求", systemImage: "waveform.path.ecg")
+                        Label("工具", systemImage: "wrench.and.screwdriver.fill")
                     }
-                    .tag(ConcordTab.requests)
+                    .tag(ConcordTab.utilities)
 
                 MoreToolboxView()
                     .tabItem {
-                        Label("更多", systemImage: "square.grid.2x2.fill")
+                        Label("更多", systemImage: "ellipsis.circle.fill")
                     }
                     .tag(ConcordTab.more)
             }
@@ -78,6 +97,7 @@ struct RootTabView: View {
                     .zIndex(10)
             }
         }
+        .preferredColorScheme(preferredScheme)
         .animation(.snappy(duration: 0.25), value: store.bannerMessage)
         .alert(
             "操作提示",

@@ -1,6 +1,7 @@
 import SwiftUI
+import UIKit
 
-// MARK: - Surge / Loon / QX / Stash Modules Sub-View (pushed inside MoreToolboxView)
+// MARK: - Surge 6.11 `SGUModuleViewController`: Modules Manager with Category Filter Bar
 
 struct ModulesManagerView: View {
     @EnvironmentObject private var store: ConcordStore
@@ -8,6 +9,17 @@ struct ModulesManagerView: View {
     @State private var showManualModuleSheet = false
     @State private var importURLString = ""
     @State private var isImporting = false
+    @State private var selectedCategory = "__all__"
+
+    private var availableCategories: [String] {
+        let cats = Set(store.modules.map { $0.category.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        return cats.sorted()
+    }
+
+    private var filteredModules: [InstalledSurgeModule] {
+        guard selectedCategory != "__all__" else { return store.modules }
+        return store.modules.filter { $0.category.trimmingCharacters(in: .whitespacesAndNewlines) == selectedCategory }
+    }
 
     var body: some View {
         Group {
@@ -15,52 +27,75 @@ struct ModulesManagerView: View {
                 ContentUnavailableView {
                     Label("尚未安装模块", systemImage: "puzzlepiece.extension")
                 } description: {
-                    Text("Concord 原生支持 Surge .sgmodule、Loon .plugin、Quantumult X 片段与 Stash .stoverride（含 QuickJS 脚本、Header/Body/jq 重写与 #!arguments 参数）。")
+                    Text("原生支持 Surge .sgmodule、Loon .plugin、Quantumult X 片段与 Stash .stoverride（含 QuickJS 脚本、Header/Body/jq 重写与 #!arguments 参数）。")
                 } actions: {
                     HStack(spacing: 12) {
-                        Button("从 URL 导入") {
+                        Button("从 URL 安装") {
                             importURLString = ""
                             showImportURLSheet = true
                         }
                         .buttonStyle(.borderedProminent)
 
-                        Button("粘贴模块") {
+                        Button("新建本地模块") {
                             showManualModuleSheet = true
                         }
                         .buttonStyle(.bordered)
                     }
                 }
             } else {
-                List {
-                    Section {
-                        ForEach(store.modules) { mod in
-                            NavigationLink {
-                                ModuleDetailView(moduleId: mod.id)
-                            } label: {
-                                moduleRow(mod)
-                            }
-                        }
-                        .onDelete { offsets in
-                            Task { await store.deleteModules(at: offsets) }
-                        }
-                    } header: {
-                        HStack {
-                            Text("已安装模块 (\(store.modules.count))")
-                            Spacer()
-                            if store.isConnected {
-                                Button("刷新状态") {
-                                    Task { await store.refreshModuleStatuses() }
+                VStack(spacing: 0) {
+                    if !availableCategories.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                categoryChip("__all__", "全部 (\(store.modules.count))")
+                                ForEach(availableCategories, id: \.self) { cat in
+                                    categoryChip(cat, cat)
                                 }
-                                .font(.caption)
                             }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
                         }
-                    } footer: {
-                        Text("启用含 [MITM] hostname 的模块后，请确保已在「MitM 解密与 CA 根证书」中安装并完全信任 Concord 根证书。")
+                        .background(Color(.systemGroupedBackground))
+                    }
+
+                    List {
+                        Section {
+                            ForEach(filteredModules) { mod in
+                                NavigationLink {
+                                    ModuleDetailView(moduleId: mod.id)
+                                } label: {
+                                    moduleRow(mod)
+                                }
+                            }
+                            .onDelete { offsets in
+                                let idsToDelete = offsets.map { filteredModules[$0].id }
+                                let realOffsets = IndexSet(
+                                    store.modules.enumerated().compactMap { idx, item in
+                                        idsToDelete.contains(item.id) ? idx : nil
+                                    }
+                                )
+                                Task { await store.deleteModules(at: realOffsets) }
+                            }
+                        } header: {
+                            HStack {
+                                let enabled = store.modules.filter(\.enabled).count
+                                Text("已启用 \(enabled) / 共 \(store.modules.count) 个模块")
+                                Spacer()
+                                if store.isConnected {
+                                    Button("刷新状态") {
+                                        Task { await store.refreshModuleStatuses() }
+                                    }
+                                    .font(.caption)
+                                }
+                            }
+                        } footer: {
+                            Text("启用含 [MITM] hostname 的模块后，请确保已在「MitM」中安装并完全信任 Concord CA 根证书。")
+                        }
                     }
                 }
             }
         }
-        .navigationTitle("模块覆写")
+        .navigationTitle("模块")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -69,13 +104,13 @@ struct ModulesManagerView: View {
                         importURLString = ""
                         showImportURLSheet = true
                     } label: {
-                        Label("从 URL 导入模块 (.sgmodule)", systemImage: "link.badge.plus")
+                        Label("从 URL 安装模块 (.sgmodule)", systemImage: "link.badge.plus")
                     }
 
                     Button {
                         showManualModuleSheet = true
                     } label: {
-                        Label("新建 / 粘贴模块源码", systemImage: "doc.badge.plus")
+                        Label("新建本地模块", systemImage: "doc.badge.plus")
                     }
 
                     if store.modules.contains(where: { $0.sourceURL?.isEmpty == false }) {
@@ -83,12 +118,13 @@ struct ModulesManagerView: View {
                         Button {
                             Task { await store.updateAllRemoteModules() }
                         } label: {
-                            Label("更新全部远程模块", systemImage: "arrow.triangle.2.circlepath")
+                            Label("检查并更新所有模块", systemImage: "arrow.triangle.2.circlepath")
                         }
                     }
                 } label: {
                     Image(systemName: "plus.circle.fill")
                 }
+                .accessibilityLabel("安装或管理模块")
             }
         }
         .sheet(isPresented: $showImportURLSheet) {
@@ -97,6 +133,21 @@ struct ModulesManagerView: View {
         .sheet(isPresented: $showManualModuleSheet) {
             ModuleEditorSheet(existingModule: nil)
         }
+    }
+
+    private func categoryChip(_ id: String, _ title: String) -> some View {
+        let active = (selectedCategory == id)
+        return Button {
+            selectedCategory = id
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(active ? Color.indigo : Color(.secondarySystemGroupedBackground), in: Capsule())
+                .foregroundStyle(active ? .white : .primary)
+        }
+        .buttonStyle(.plain)
     }
 
     private func moduleRow(_ mod: InstalledSurgeModule) -> some View {
@@ -183,7 +234,7 @@ struct ModulesManagerView: View {
                     Text("支持 Surge (.sgmodule)、Loon (.plugin)、Quantumult X 片段及 Stash (.stoverride) 链接。")
                 }
             }
-            .navigationTitle("从 URL 导入模块")
+            .navigationTitle("安装模块")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -197,7 +248,7 @@ struct ModulesManagerView: View {
                             do {
                                 try await store.importModuleFromURL(importURLString)
                                 showImportURLSheet = false
-                                store.showBanner("模块已导入")
+                                store.showBanner("模块已安装")
                             } catch {
                                 store.errorMessage = error.localizedDescription
                             }
@@ -206,7 +257,7 @@ struct ModulesManagerView: View {
                         if isImporting {
                             ProgressView()
                         } else {
-                            Text("导入")
+                            Text("安装")
                         }
                     }
                     .disabled(isImporting || importURLString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -217,7 +268,7 @@ struct ModulesManagerView: View {
     }
 }
 
-// MARK: - MitM & Root CA Sub-View (pushed inside MoreToolboxView)
+// MARK: - Surge `SGUEditHTTPSViewController`: MitM & Root CA View
 
 struct MitmConfigView: View {
     @EnvironmentObject private var store: ConcordStore
@@ -229,17 +280,24 @@ struct MitmConfigView: View {
             Section {
                 Toggle("由客户端接管 MitM 与模块合成", isOn: bindingAndReload(\.overrideProfileMitm))
                 if store.mitmSettings.overrideProfileMitm {
-                    Toggle("启用 MitM 引擎", isOn: bindingAndReload(\.enableMitm))
+                    Toggle("启用 MitM 解密引擎", isOn: bindingAndReload(\.enableMitm))
                     Toggle("解密 HTTPS (TLS)", isOn: bindingAndReload(\.decryptTLS))
                         .disabled(!store.mitmSettings.enableMitm)
                     Toggle("支持客户端 HTTP/2 (h2)", isOn: bindingAndReload(\.enableH2))
-                    Toggle("跳过上游证书校验", isOn: bindingAndReload(\.skipServerCertVerify))
-                    Toggle("记录 HTTP 抓包明细", isOn: bindingAndReload(\.enableCapture))
+                    Toggle("跳过服务端证书校验", isOn: bindingAndReload(\.skipServerCertVerify))
+                    Toggle("捕获 HTTP 报文供查看器检索", isOn: bindingAndReload(\.enableCapture))
+                    Toggle("在捕获结果中隐藏 *.apple.com 请求", isOn: Binding(
+                        get: { store.mitmSettings.hideAppleRequests },
+                        set: { val in
+                            store.mitmSettings.hideAppleRequests = val
+                            store.saveState()
+                        }
+                    ))
                 }
             } header: {
-                Text("MitM 解密引擎")
+                Text("MitM 引擎")
             } footer: {
-                Text("开启「记录 HTTP 抓包明细」后，可直接前往底部「请求 → HTTP 抓包」查看解密后的报文 Header、Body 与重写动作。")
+                Text("隐藏 *.apple.com 与 *.icloud.com 仅在「最近的请求」捕获结果中过滤噪声，不会影响出站路由或模块规则。")
             }
 
             Section {
@@ -264,7 +322,7 @@ struct MitmConfigView: View {
                     Button {
                         Task { await store.installMitmProfileViaSafari() }
                     } label: {
-                        Label("通过 Safari 一键安装 CA 描述文件", systemImage: "safari.fill")
+                        Label("安装新的 CA 证书描述文件 (Safari)", systemImage: "safari.fill")
                             .fontWeight(.medium)
                     }
 
@@ -272,31 +330,31 @@ struct MitmConfigView: View {
                         item: cert.pem,
                         preview: SharePreview("Concord-MITM-CA.pem")
                     ) {
-                        Label("导出 CA 证书 PEM 文本", systemImage: "square.and.arrow.up")
+                        Label("导出 CA 证书 PEM 文件", systemImage: "square.and.arrow.up")
                     }
 
                     Button(role: .destructive) {
                         showRotateCAConfirm = true
                     } label: {
-                        Label("重新生成 CA 根证书", systemImage: "arrow.counterclockwise")
+                        Label("生成新的 CA 证书", systemImage: "arrow.counterclockwise")
                     }
                 } else {
                     Button {
                         Task { await store.generateOrRotateMitmCA() }
                     } label: {
-                        Label("立即生成 MitM CA 根证书", systemImage: "plus.seal.fill")
+                        Label("生成新的 CA 根证书", systemImage: "plus.seal.fill")
                     }
                 }
             } header: {
-                Text("MitM 根证书 (Root CA)")
+                Text("CA 根证书")
             } footer: {
-                Text("安装信任两步：① 点击上方按钮在 Safari 允许下载后，去「设置 → 已下载描述文件」完成安装；② 去「设置 → 通用 → 关于本机 → 证书信任设置」开启对应 Concord CA 的完全信任。")
+                Text("安装信任两步：① 点击上方按钮在 Safari 允许下载后，去「系统设置 → 已下载描述文件」完成安装；② 去「系统设置 → 通用 → 关于本机 → 证书信任设置」开启对应 Concord CA 的完全信任。")
             }
 
             if store.mitmSettings.overrideProfileMitm {
                 Section {
                     HStack {
-                        TextField("新增解密域名，如 *.example.com 或 -exclude.com", text: $newHostname)
+                        TextField("添加主机名，如 *.example.com 或 -*.apple.com", text: $newHostname)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
@@ -314,7 +372,7 @@ struct MitmConfigView: View {
                     }
 
                     if store.mitmSettings.hostnames.isEmpty {
-                        Text("暂无额外自定义域名（已启用 Surge 模块内的 [MITM] hostname 会自动合并生效）")
+                        Text("暂无额外自定义主机名（已启用模块内的 [MITM] hostname 会自动合并生效）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
@@ -328,11 +386,13 @@ struct MitmConfigView: View {
                         }
                     }
                 } header: {
-                    Text("自定义 MitM 主机名 (\(store.mitmSettings.hostnames.count))")
+                    Text("主机名 (\(store.mitmSettings.hostnames.count))")
+                } footer: {
+                    Text("不建议对 *.apple.com 开启 MitM 解密，iOS 系统的证书固定策略会导致部分系统服务拒绝连接。")
                 }
             }
         }
-        .navigationTitle("MitM 与根证书")
+        .navigationTitle("MitM")
         .navigationBarTitleDisplayMode(.inline)
         .confirmationDialog(
             "重新生成 MitM CA 根证书？",
@@ -359,7 +419,7 @@ struct MitmConfigView: View {
     }
 }
 
-// MARK: - Module Detail, Source Editor & Exchange Detail Sheets
+// MARK: - Module Detail & Source Editor
 
 struct ModuleDetailView: View {
     @EnvironmentObject private var store: ConcordStore
@@ -380,12 +440,15 @@ struct ModuleDetailView: View {
                     Section("模块信息") {
                         LabeledContent("名称", value: mod.name)
                         LabeledContent("识别格式", value: mod.format.uppercased())
+                        if !mod.category.isEmpty {
+                            LabeledContent("分类", value: mod.category)
+                        }
                         if !mod.author.isEmpty {
                             LabeledContent("作者", value: mod.author)
                         }
                         if let url = mod.sourceURL, !url.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("远程地址")
+                                Text("外部 URL")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 Text(url)
@@ -447,28 +510,40 @@ struct ModuleDetailView: View {
                                 .padding(.vertical, 4)
                             }
 
-                            Button("保存并应用模块参数") {
-                                Task {
-                                    try? await store.saveOrUpdateModule(
-                                        existingId: mod.id,
-                                        fallbackName: mod.name,
-                                        sourceURL: mod.sourceURL,
-                                        rawText: mod.rawText,
-                                        arguments: draftArguments
-                                    )
-                                    await reloadIssues(for: mod)
-                                    store.showBanner("模块参数已更新")
+                            HStack {
+                                Button("恢复默认参数") {
+                                    var defaults: [String: String] = [:]
+                                    for arg in mod.declaredArguments {
+                                        defaults[arg.name] = arg.defaultValue
+                                    }
+                                    draftArguments = defaults
                                 }
+
+                                Spacer()
+
+                                Button("保存参数") {
+                                    Task {
+                                        try? await store.saveOrUpdateModule(
+                                            existingId: mod.id,
+                                            fallbackName: mod.name,
+                                            sourceURL: mod.sourceURL,
+                                            rawText: mod.rawText,
+                                            arguments: draftArguments
+                                        )
+                                        await reloadIssues(for: mod)
+                                        store.showBanner("模块参数已更新")
+                                    }
+                                }
+                                .fontWeight(.semibold)
                             }
-                            .fontWeight(.semibold)
                         } header: {
-                            Text("模块参数 (#!arguments)")
+                            Text("编辑参数 (#!arguments)")
                         }
                     }
 
                     if store.isConnected, let status = store.moduleStatuses[mod.engineKey] {
                         Section("运行时状态") {
-                            LabeledContent("当前生效", value: status.inForce ? "是 (In Force)" : "未生效")
+                            LabeledContent("当前生效", value: status.inForce ? "是" : "未生效")
                             if !status.refusedRules.isEmpty {
                                 ForEach(status.refusedRules) { refused in
                                     Text("第 \(refused.line) 行未采纳：\(refused.detail)")
@@ -479,13 +554,13 @@ struct ModuleDetailView: View {
                             Button {
                                 Task { await store.refetchModuleScripts(engineKey: mod.engineKey) }
                             } label: {
-                                Label("重新拉取远程 JS 脚本依赖", systemImage: "arrow.down.doc")
+                                Label("重新拉取外部脚本资源", systemImage: "arrow.down.doc")
                             }
                         }
                     }
 
                     if !inspectionIssues.isEmpty {
-                        Section("内核静态诊断 (\(inspectionIssues.count))") {
+                        Section("静态诊断 (\(inspectionIssues.count))") {
                             ForEach(inspectionIssues) { issue in
                                 VStack(alignment: .leading, spacing: 3) {
                                     if let line = issue.index {
@@ -504,7 +579,7 @@ struct ModuleDetailView: View {
                         Button {
                             showSourceEditor = true
                         } label: {
-                            Label("查看 / 编辑模块源码", systemImage: "chevron.left.forwardslash.chevron.right")
+                            Label("编辑内容", systemImage: "chevron.left.forwardslash.chevron.right")
                         }
                     }
                 }
@@ -550,7 +625,7 @@ struct ModuleEditorSheet: View {
         NavigationStack {
             Form {
                 Section("元数据") {
-                    TextField("模块备注名（留空自动读取 #!name）", text: $name)
+                    TextField("模块名称（留空读取 #!name）", text: $name)
                     TextField("可选远程更新 URL", text: $sourceURL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
@@ -565,9 +640,9 @@ struct ModuleEditorSheet: View {
                         .autocorrectionDisabled()
                 } header: {
                     HStack {
-                        Text("模块内容 (.sgmodule / .plugin / .stoverride)")
+                        Text("模块源码")
                         Spacer()
-                        Button("校验解析") {
+                        Button("预检语法") {
                             Task { await runPreview() }
                         }
                         .font(.caption.weight(.semibold))
@@ -579,7 +654,7 @@ struct ModuleEditorSheet: View {
                     }
                 }
             }
-            .navigationTitle(existingModule == nil ? "新建 / 粘贴模块" : "编辑模块")
+            .navigationTitle(existingModule == nil ? "新建模块" : "编辑模块")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -613,7 +688,7 @@ struct ModuleEditorSheet: View {
                     rawText = mod.rawText
                 } else if rawText.isEmpty {
                     rawText = """
-                    #!name=示例 Surge 模块
+                    #!name=自定义模块
                     #!desc=演示 URL 重写与 MITM Hostname
 
                     [URL Rewrite]
@@ -631,18 +706,28 @@ struct ModuleEditorSheet: View {
         do {
             let view = try await store.inspectModuleText(rawText)
             let issues = view.issues.values.reduce(0) { $0 + $1.count }
-            previewSummary = "识别格式：\(view.format.uppercased()) · 名称：\(view.meta.name ?? "未声明") · 参数 \(view.arguments.count) 个 · 脚本 \(view.declaredScripts.count) 个 · 警告 \(issues) 条"
+            previewSummary = "格式：\(view.format.uppercased()) · 名称：\(view.meta.name ?? "未声明") · 参数 \(view.arguments.count) · 脚本 \(view.declaredScripts.count) · 警告 \(issues)"
         } catch {
             previewSummary = "解析失败：\(error.localizedDescription)"
         }
     }
 }
 
+// MARK: - Surge 6.11 `SGURequestDetailBaseViewController`: Segmented Request Inspector + Copy as cURL
+
 struct MitmExchangeDetailSheet: View {
     @EnvironmentObject private var store: ConcordStore
     @Environment(\.dismiss) private var dismiss
     let summary: ConcordMitmExchangeSummary
 
+    enum DetailTab: String, CaseIterable {
+        case summary = "概览"
+        case headers = "Header"
+        case reqBody = "请求体"
+        case respBody = "响应体"
+    }
+
+    @State private var selectedTab: DetailTab = .summary
     @State private var detail: ConcordMitmExchangeDetail?
     @State private var reqBody: ConcordMitmBody?
     @State private var respBody: ConcordMitmBody?
@@ -650,93 +735,65 @@ struct MitmExchangeDetailSheet: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                Section("请求概览") {
-                    LabeledContent("方法与状态", value: "\(summary.method) · \(summary.status)")
-                    LabeledContent("协议与耗时", value: "\(detail?.proto ?? "HTTP") · \(summary.duration) ms")
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("URL")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(summary.url)
-                            .font(.caption.monospaced())
-                            .textSelection(.enabled)
-                    }
-                    if let orig = detail?.originalUrl, !orig.isEmpty, orig != summary.url {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("改写前原始 URL")
-                                .font(.caption)
-                                .foregroundStyle(.purple)
-                            Text(orig)
-                                .font(.caption.monospaced())
-                                .textSelection(.enabled)
-                        }
-                    }
-                    if let actions = detail?.actionKinds ?? summary.actionKinds, !actions.isEmpty {
-                        LabeledContent("命中动作", value: actions.joined(separator: ", "))
+            VStack(spacing: 0) {
+                Picker("详情分栏", selection: $selectedTab) {
+                    ForEach(DetailTab.allCases, id: \.self) { tab in
+                        Text(tab.rawValue).tag(tab)
                     }
                 }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
 
-                if let detail {
-                    Section("Request Headers (\(detail.requestHeader.count))") {
-                        ForEach(detail.requestHeader.keys.sorted(), id: \.self) { k in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(k)
-                                    .font(.caption.monospaced().weight(.semibold))
-                                Text((detail.requestHeader[k] ?? []).joined(separator: "; "))
-                                    .font(.caption.monospaced())
+                List {
+                    switch selectedTab {
+                    case .summary:
+                        summarySections
+                    case .headers:
+                        headersSections
+                    case .reqBody:
+                        bodySection(title: "Request Body", bodyData: reqBody, byteSize: summary.requestSize)
+                    case .respBody:
+                        bodySection(title: "Response Body", bodyData: respBody, byteSize: summary.responseSize)
+                    }
+
+                    if loading {
+                        Section {
+                            HStack {
+                                ProgressView()
+                                Text("正在读取解密报文…")
+                                    .font(.footnote)
                                     .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
                             }
-                        }
-                    }
-
-                    if let respHeaders = detail.responseHeader {
-                        Section("Response Headers (\(respHeaders.count))") {
-                            ForEach(respHeaders.keys.sorted(), id: \.self) { k in
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(k)
-                                        .font(.caption.monospaced().weight(.semibold))
-                                    Text((respHeaders[k] ?? []).joined(separator: "; "))
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .textSelection(.enabled)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let reqBody {
-                    Section("Request Body") {
-                        Text(reqBody.previewText)
-                            .font(.caption.monospaced())
-                            .textSelection(.enabled)
-                    }
-                }
-
-                if let respBody {
-                    Section("Response Body\(respBody.truncated == true ? " (已截断)" : "")") {
-                        Text(respBody.previewText)
-                            .font(.caption.monospaced())
-                            .textSelection(.enabled)
-                    }
-                }
-
-                if loading {
-                    Section {
-                        HStack {
-                            ProgressView()
-                            Text("正在从隧道读取报文详情…")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
                         }
                     }
                 }
             }
-            .navigationTitle("报文 #\(summary.id)")
+            .navigationTitle("\(summary.method) · \(summary.status)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        Button {
+                            let cmd = ConcordStore.buildCurlCommand(summary: summary, detail: detail, requestBody: reqBody)
+                            UIPasteboard.general.string = cmd
+                            store.showBanner("已复制 cURL 命令")
+                        } label: {
+                            Label("复制为 cURL 命令", systemImage: "terminal")
+                        }
+
+                        Button {
+                            UIPasteboard.general.string = summary.url
+                            store.showBanner("已复制 URL")
+                        } label: {
+                            Label("复制请求 URL", systemImage: "link")
+                        }
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("复制 cURL 或 URL")
+                }
+
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }
@@ -747,6 +804,121 @@ struct MitmExchangeDetailSheet: View {
                 reqBody = qb
                 respBody = pb
                 loading = false
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var summarySections: some View {
+        Section("请求摘要") {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("URL")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(summary.url)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+            }
+
+            if let orig = detail?.originalUrl, !orig.isEmpty, orig != summary.url {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("重写前原始 URL")
+                        .font(.caption)
+                        .foregroundStyle(.purple)
+                    Text(orig)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                }
+            }
+
+            LabeledContent("HTTP 协议", value: detail?.proto ?? "HTTP")
+            LabeledContent("状态码", value: summary.status == 0 ? "进行中" : "\(summary.status)")
+            LabeledContent("Content-Type", value: summary.contentType ?? "—")
+            if let actions = detail?.actionKinds ?? summary.actionKinds, !actions.isEmpty {
+                LabeledContent("模块/重写动作", value: actions.joined(separator: ", "))
+            }
+        }
+
+        Section("阶段耗时与大小") {
+            LabeledContent("首字节耗时 (TTFB)", value: "\(detail?.ttfb ?? summary.duration) ms")
+                .monospacedDigit()
+            LabeledContent("总耗时", value: "\(summary.duration) ms")
+                .monospacedDigit()
+            LabeledContent("请求体大小", value: ByteFormatter.formatBytes(summary.requestSize))
+                .monospacedDigit()
+            LabeledContent("响应体大小", value: ByteFormatter.formatBytes(summary.responseSize))
+                .monospacedDigit()
+        }
+
+        Section {
+            Button {
+                let cmd = ConcordStore.buildCurlCommand(summary: summary, detail: detail, requestBody: reqBody)
+                UIPasteboard.general.string = cmd
+                store.showBanner("已复制 cURL 命令到剪贴板")
+            } label: {
+                Label("复制为 cURL 命令", systemImage: "terminal.fill")
+                    .fontWeight(.medium)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var headersSections: some View {
+        if let detail {
+            Section("Request Headers (\(detail.requestHeader.count))") {
+                ForEach(detail.requestHeader.keys.sorted(), id: \.self) { k in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(k)
+                            .font(.caption.monospaced().weight(.semibold))
+                        Text((detail.requestHeader[k] ?? []).joined(separator: "; "))
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+
+            if let respHeaders = detail.responseHeader {
+                Section("Response Headers (\(respHeaders.count))") {
+                    ForEach(respHeaders.keys.sorted(), id: \.self) { k in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(k)
+                                .font(.caption.monospaced().weight(.semibold))
+                            Text((respHeaders[k] ?? []).joined(separator: "; "))
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+        } else if !loading {
+            Section {
+                Text("未获取到 Header 明细")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bodySection(title: String, bodyData: ConcordMitmBody?, byteSize: Int64) -> some View {
+        Section("\(title) (\(ByteFormatter.formatBytes(byteSize))\(bodyData?.truncated == true ? " · 已截断" : ""))") {
+            if let bodyData {
+                Button {
+                    UIPasteboard.general.string = bodyData.previewText
+                    store.showBanner("已复制 \(title)")
+                } label: {
+                    Label("复制正文内容", systemImage: "doc.on.doc")
+                        .font(.caption.weight(.semibold))
+                }
+                Text(bodyData.previewText)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+            } else if !loading {
+                Text("无正文内容")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
         }
     }
