@@ -631,7 +631,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         pathMonitor = monitor
     }
 
-    private func handlePhysicalPathChanged(_ path: NWPath) async {
+    private func handlePhysicalPathChanged(_ path: Network.NWPath) async {
         stateLock.lock()
         let cfg = activeLaunchConfig
         let prevSnap = lastPhysicalSnapshot

@@ -334,7 +334,7 @@ enum ModuleResourceSupport {
 
     // MARK: - PacketTunnel Attached Scripts & Live iOS `$network` Polyfill (`pdp_ip0` vs `en0`)
 
-    static func detectPhysicalNetworkSnapshot(path: NWPath?) -> PhysicalNetworkSnapshot {
+    static func detectPhysicalNetworkSnapshot(path: Network.NWPath?) -> PhysicalNetworkSnapshot {
         var wifiIPv4: (String, String)?
         var cellIPv4: (String, String)?
         var otherIPv4: (String, String)?
@@ -475,7 +475,7 @@ enum ModuleResourceSupport {
     static func writeTunnelAttachedScripts(
         _ attachedScripts: [String: String],
         toHome homeURL: URL,
-        path: NWPath?
+        path: Network.NWPath?
     ) -> PhysicalNetworkSnapshot {
         let snap = detectPhysicalNetworkSnapshot(path: path)
         guard !attachedScripts.isEmpty else { return snap }
