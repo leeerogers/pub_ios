@@ -485,19 +485,19 @@ struct McpServerConfigView: View {
                         .autocorrectionDisabled()
                 }
 
-                HStack {
-                    Button("随机生成密钥") {
-                        store.generateRandomMcpApiKey()
-                        store.showBanner("已生成并应用新的访问密钥")
-                    }
+                Button {
+                    commitPort()
+                    store.showBanner("MCP 服务器设置已生效")
+                } label: {
+                    Label("保存并应用", systemImage: "checkmark.circle.fill")
+                        .fontWeight(.semibold)
+                }
 
-                    Spacer()
-
-                    Button("保存并应用") {
-                        commitPort()
-                        store.showBanner("MCP 服务器设置已生效")
-                    }
-                    .fontWeight(.semibold)
+                Button {
+                    store.generateRandomMcpApiKey()
+                    store.showBanner("已生成并应用新的访问密钥")
+                } label: {
+                    Label("随机生成新密钥", systemImage: "key.radiowaves.forward.fill")
                 }
             } header: {
                 Text("鉴权安全")

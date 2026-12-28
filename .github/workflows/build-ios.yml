@@ -21,7 +21,7 @@ on:
         description: "Marketing Version (CFBundleShortVersionString)"
         required: false
         type: string
-        default: "1.2.4"
+        default: "1.2.5"
       runner_label:
         description: "GitHub Hosted macOS Runner"
         required: false
@@ -294,7 +294,7 @@ jobs:
         run: |
           set -euo pipefail
           BUILD_NUM="${{ github.run_number }}"
-          VERSION="${{ inputs.marketing_version || '1.2.4' }}"
+          VERSION="${{ inputs.marketing_version || '1.2.5' }}"
 
           xcodebuild archive \
             -project Concord.xcodeproj \
@@ -535,7 +535,7 @@ jobs:
         run: |
           set -euo pipefail
           BUILD_NUM="${{ github.run_number }}"
-          VERSION="${{ inputs.marketing_version || '1.2.4' }}"
+          VERSION="${{ inputs.marketing_version || '1.2.5' }}"
 
           xcodebuild archive \
             -project Concord.xcodeproj \

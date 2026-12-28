@@ -223,7 +223,7 @@ enum ModuleResourceSupport {
 
     static func fetchUTF8WithMirrorFallback(
         urlString: String,
-        userAgent: String = "Surge iOS/3370 Concord/1.2.4"
+        userAgent: String = "Surge iOS/3370 Concord/1.2.5"
     ) async throws -> String {
         let candidates = candidateMirrorURLs(for: urlString)
         guard !candidates.isEmpty else {

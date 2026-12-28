@@ -426,6 +426,9 @@ struct ModuleDetailView: View {
     let moduleId: UUID
 
     @State private var draftArguments: [String: String] = [:]
+    @State private var didInitializeDraft = false
+    @State private var isSavingArguments = false
+    @State private var showResetArgsConfirm = false
     @State private var showSourceEditor = false
     @State private var inspectionIssues: [ConcordMitmIssue] = []
     @State private var lastScriptLogs: [String] = []
@@ -536,34 +539,37 @@ struct ModuleDetailView: View {
                                 .padding(.vertical, 4)
                             }
 
-                            HStack {
-                                Button("恢复默认参数") {
-                                    var defaults: [String: String] = [:]
-                                    for arg in mod.declaredArguments {
-                                        defaults[arg.name] = arg.defaultValue
-                                    }
-                                    draftArguments = defaults
+                            Button {
+                                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                                Task {
+                                    await commitArguments(for: mod, silent: false)
                                 }
-
-                                Spacer()
-
-                                Button("保存参数") {
-                                    Task {
-                                        try? await store.saveOrUpdateModule(
-                                            existingId: mod.id,
-                                            fallbackName: mod.name,
-                                            sourceURL: mod.sourceURL,
-                                            rawText: mod.rawText,
-                                            arguments: draftArguments
+                            } label: {
+                                HStack {
+                                    if isSavingArguments {
+                                        ProgressView().controlSize(.small)
+                                        Text("正在保存并热重载…")
+                                    } else {
+                                        Label(
+                                            hasUnsavedChanges(for: mod) ? "保存并应用参数（有未保存修改）" : "保存并应用参数",
+                                            systemImage: "checkmark.circle.fill"
                                         )
-                                        await reloadIssues(for: mod)
-                                        store.showBanner("模块参数已更新")
+                                        .fontWeight(.semibold)
                                     }
                                 }
-                                .fontWeight(.semibold)
                             }
+                            .disabled(isSavingArguments)
+
+                            Button(role: .destructive) {
+                                showResetArgsConfirm = true
+                            } label: {
+                                Label("恢复默认参数", systemImage: "arrow.counterclockwise")
+                            }
+                            .disabled(isSavingArguments)
                         } header: {
                             Text("编辑参数 (#!arguments)")
+                        } footer: {
+                            Text("修改后点击「保存并应用参数」（或直接返回上一页）即自动落盘并热重载至运行中的隧道。")
                         }
                     }
 
@@ -582,7 +588,11 @@ struct ModuleDetailView: View {
                                             .font(.subheadline.weight(.semibold))
                                         Spacer()
                                         Button {
+                                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                                             Task {
+                                                if hasUnsavedChanges(for: mod) {
+                                                    await commitArguments(for: mod, silent: true)
+                                                }
                                                 if let out = await store.runModuleTaskScript(
                                                     scriptName: panel.scriptName,
                                                     panelId: panel.id,
@@ -624,7 +634,11 @@ struct ModuleDetailView: View {
                                     }
                                     Spacer()
                                     Button {
+                                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                                         Task {
+                                            if hasUnsavedChanges(for: mod) {
+                                                await commitArguments(for: mod, silent: true)
+                                            }
                                             let matchingPanel = parsed.panels.first { $0.scriptName == taskScript.name }
                                             if let out = await store.runModuleTaskScript(
                                                 scriptName: taskScript.name,
@@ -713,11 +727,64 @@ struct ModuleDetailView: View {
                 }
                 .navigationTitle(mod.name)
                 .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    if !mod.declaredArguments.isEmpty && hasUnsavedChanges(for: mod) {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("保存") {
+                                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                                Task { await commitArguments(for: mod, silent: false) }
+                            }
+                            .fontWeight(.bold)
+                            .disabled(isSavingArguments)
+                        }
+                    }
+                }
+                .confirmationDialog(
+                    "恢复所有参数为默认值？",
+                    isPresented: $showResetArgsConfirm,
+                    titleVisibility: .visible
+                ) {
+                    Button("恢复默认并保存", role: .destructive) {
+                        var defaults: [String: String] = [:]
+                        for arg in mod.declaredArguments {
+                            defaults[arg.name] = arg.defaultValue
+                        }
+                        draftArguments = defaults
+                        Task { await commitArguments(for: mod, silent: false) }
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("当前填写的自定义参数将被模块声明的默认值替换。")
+                }
                 .sheet(isPresented: $showSourceEditor) {
                     ModuleEditorSheet(existingModule: mod)
                 }
+                .onAppear {
+                    if !didInitializeDraft {
+                        var seeded: [String: String] = [:]
+                        for arg in mod.declaredArguments {
+                            seeded[arg.name] = mod.arguments[arg.name] ?? arg.defaultValue
+                        }
+                        draftArguments = seeded
+                        didInitializeDraft = true
+                    }
+                }
+                .onDisappear {
+                    if let currentMod = store.modules.first(where: { $0.id == moduleId }),
+                       hasUnsavedChanges(for: currentMod) {
+                        let pendingArgs = draftArguments
+                        Task {
+                            try? await store.saveOrUpdateModule(
+                                existingId: currentMod.id,
+                                fallbackName: currentMod.name,
+                                sourceURL: currentMod.sourceURL,
+                                rawText: currentMod.rawText,
+                                arguments: pendingArgs
+                            )
+                        }
+                    }
+                }
                 .task {
-                    draftArguments = mod.arguments
                     let remoteURLs = ModuleResourceSupport.extractRemoteResourceURLs(from: mod.rawText)
                     let missingAny = remoteURLs.contains { mod.cachedScripts?[$0]?.isEmpty ?? true }
                     if missingAny {
@@ -738,6 +805,49 @@ struct ModuleDetailView: View {
     private func isBooleanLike(_ val: String) -> Bool {
         let lower = val.lowercased()
         return lower == "true" || lower == "false"
+    }
+
+    private func hasUnsavedChanges(for mod: InstalledSurgeModule) -> Bool {
+        guard didInitializeDraft else { return false }
+        for arg in mod.declaredArguments {
+            let saved = mod.arguments[arg.name] ?? arg.defaultValue
+            let draft = draftArguments[arg.name] ?? saved
+            if draft != saved {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func commitArguments(for mod: InstalledSurgeModule, silent: Bool) async {
+        guard !isSavingArguments else { return }
+        isSavingArguments = true
+        defer { isSavingArguments = false }
+
+        var fullArgs: [String: String] = [:]
+        for arg in mod.declaredArguments {
+            fullArgs[arg.name] = draftArguments[arg.name] ?? mod.arguments[arg.name] ?? arg.defaultValue
+        }
+
+        do {
+            let latestMod = store.modules.first(where: { $0.id == mod.id }) ?? mod
+            try await store.saveOrUpdateModule(
+                existingId: latestMod.id,
+                fallbackName: latestMod.name,
+                sourceURL: latestMod.sourceURL,
+                rawText: latestMod.rawText,
+                arguments: fullArgs
+            )
+            draftArguments = fullArgs
+            if let updated = store.modules.first(where: { $0.id == mod.id }) {
+                await reloadIssues(for: updated)
+            }
+            if !silent {
+                store.showBanner(store.isConnected ? "模块参数已保存并热重载生效" : "模块参数已保存")
+            }
+        } catch {
+            store.errorMessage = "保存模块参数失败：\(error.localizedDescription)"
+        }
     }
 
     private func panelStyleColor(_ style: String) -> Color {

@@ -321,6 +321,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     meshSub = nil
                 }
 
+                // Trigger `network-changed` event scripts (such as `po0w.sgmodule`) whenever
+                // module arguments or profile settings are hot-reloaded while connected.
+                try? await ConcordCoreSession.shared.callVoid(
+                    method: "network.update",
+                    paramsObject: ["interfaceChanged": false],
+                    timeoutSeconds: 8
+                )
+
                 let encoded = try? JSONEncoder().encode(res)
                 return .success(encoded)
             } catch {
