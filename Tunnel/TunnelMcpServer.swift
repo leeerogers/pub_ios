@@ -209,7 +209,7 @@ final class TunnelMcpServer {
             let healthObj: [String: Any] = [
                 "ok": true,
                 "server": "concord-ios-mcp",
-                "version": "1.2.3",
+                "version": "1.2.4",
                 "uptimeSeconds": snap.uptimeSeconds,
                 "memoryFootprintMB": snap.memoryFootprintMB,
                 "toolsCount": Self.toolDefinitions.count
@@ -232,7 +232,7 @@ final class TunnelMcpServer {
                 let info: [String: Any] = [
                     "name": "concord",
                     "title": "Concord iOS",
-                    "version": "1.2.3",
+                    "version": "1.2.4",
                     "protocol": "mcp-streamable-http",
                     "tools": Self.toolDefinitions.count
                 ]
@@ -358,7 +358,7 @@ final class TunnelMcpServer {
                 "serverInfo": [
                     "name": "concord",
                     "title": "Concord iOS",
-                    "version": "1.2.3"
+                    "version": "1.2.4"
                 ],
                 "instructions": "Concord iOS PacketTunnel MCP server controlling Rust userspace TUN routing, Clash/Mihomo policy groups, MITM decrypted HTTP captures, HAR exports, Surge modules, internal DNS, diagnostics, and Tailscale mesh."
             ])
@@ -732,6 +732,17 @@ final class TunnelMcpServer {
                 try await ConcordCoreSession.shared.callVoid(method: "mitm.fetchModule", paramsObject: params)
                 return (Self.prettyJSON(["fetched": true]), false)
 
+            case "concord_mitm_run_script":
+                guard let scriptName = args["name"] as? String, !scriptName.isEmpty else {
+                    return ("Missing required 'name' of cron/event/generic script", true)
+                }
+                let raw = try await ConcordCoreSession.shared.callRaw(
+                    method: "mitm.runScript",
+                    paramsObject: ["name": scriptName],
+                    timeoutSeconds: 35
+                )
+                return (Self.prettyData(raw), false)
+
             case "concord_mitm_query_captures":
                 let limit = max(1, min(64, (args["limit"] as? Int) ?? 30))
                 var filter: [String: Any] = [:]
@@ -799,7 +810,7 @@ final class TunnelMcpServer {
                 let har: [String: Any] = [
                     "log": [
                         "version": "1.2",
-                        "creator": ["name": "Concord iOS MCP", "version": "1.2.3"],
+                        "creator": ["name": "Concord iOS MCP", "version": "1.2.4"],
                         "entries": entries
                     ]
                 ]
@@ -919,6 +930,9 @@ final class TunnelMcpServer {
         tool("concord_mitm_fetch_modules", title: "Fetch Module Scripts", "Re-download remote JavaScript resources referenced by installed Surge modules.", props: [
             "name": ["type": "string", "description": "Optional module engine key; omit to refresh all"]
         ], readOnly: false, openWorld: true),
+        tool("concord_mitm_run_script", title: "Run Module Task Script", "Manually execute a Surge module cron, event, or generic/panel script (with $trigger='button') and return its output and console logs.", props: [
+            "name": ["type": "string", "description": "Script name declared in [Script], e.g. 'PO0W 面板'"]
+        ], required: ["name"], readOnly: false, openWorld: true),
         tool("concord_mitm_query_captures", title: "List Captured HTTP Requests", "Query recent HTTP/HTTPS exchanges captured by Concord MITM.", props: [
             "query": ["type": "string", "description": "Optional URL/host/method filter"],
             "limit": ["type": "integer", "description": "Max exchanges (1..64, default: 30)"]

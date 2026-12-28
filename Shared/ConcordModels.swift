@@ -220,6 +220,9 @@ struct InstalledSurgeModule: Identifiable, Codable, Equatable {
     var asksConsent: Bool = false
     var issueCount: Int = 0
     var updatedAt: Date = Date()
+    /// Locally cached UTF-8 contents of remote `script-path` / `jq-path` URLs referenced by this module.
+    /// Optional for seamless backwards-compatible JSON decoding from earlier state bundles.
+    var cachedScripts: [String: String]? = nil
 
     /// Unique identifier passed to Concord's `mitm.modules[].name`.
     var engineKey: String {
@@ -767,6 +770,25 @@ struct ConcordMitmModuleStatus: Codable, Identifiable, Equatable {
 
 struct ConcordMitmModuleStatusList: Codable, Equatable {
     let modules: [ConcordMitmModuleStatus]
+}
+
+struct ConcordMitmScriptOutput: Codable, Equatable {
+    let logs: [String]
+    let result: String
+    let error: String
+}
+
+struct ConcordMitmScriptRunResponse: Codable, Equatable {
+    let result: ConcordMitmScriptOutput
+}
+
+struct SurgePanelRuntimeState: Equatable {
+    var title: String
+    var content: String
+    var style: String // good, info, alert, error
+    var logs: [String]
+    var error: String?
+    var updatedAt: Date
 }
 
 struct ConcordMitmExchangeSummary: Codable, Identifiable, Equatable {

@@ -428,6 +428,7 @@ struct ModuleDetailView: View {
     @State private var draftArguments: [String: String] = [:]
     @State private var showSourceEditor = false
     @State private var inspectionIssues: [ConcordMitmIssue] = []
+    @State private var lastScriptLogs: [String] = []
 
     private var module: InstalledSurgeModule? {
         store.modules.first(where: { $0.id == moduleId })
@@ -457,6 +458,31 @@ struct ModuleDetailView: View {
                             }
                         }
                         LabeledContent("规则 / 重写 / 脚本", value: "\(mod.ruleCount) / \(mod.rewriteCount) / \(mod.scriptCount)")
+
+                        let remoteURLs = ModuleResourceSupport.extractRemoteResourceURLs(from: mod.rawText)
+                        if !remoteURLs.isEmpty {
+                            let cachedCount = remoteURLs.filter { mod.cachedScripts?[$0]?.isEmpty == false }.count
+                            LabeledContent("外部脚本缓存", value: "\(cachedCount) / \(remoteURLs.count) 已就绪")
+
+                            Button {
+                                Task {
+                                    await store.syncModuleScripts(moduleId: mod.id, forceRefresh: true)
+                                    if let refreshed = store.modules.first(where: { $0.id == mod.id }) {
+                                        await reloadIssues(for: refreshed)
+                                    }
+                                }
+                            } label: {
+                                HStack {
+                                    if store.syncingModuleIds.contains(mod.id) {
+                                        ProgressView().controlSize(.small)
+                                        Text("正在同步外部脚本资源…")
+                                    } else {
+                                        Label("同步 / 更新外部脚本资源", systemImage: "arrow.down.doc.fill")
+                                    }
+                                }
+                            }
+                            .disabled(store.syncingModuleIds.contains(mod.id))
+                        }
                     }
 
                     if !mod.declaredArguments.isEmpty {
@@ -541,6 +567,108 @@ struct ModuleDetailView: View {
                         }
                     }
 
+                    let parsed = ModuleResourceSupport.parsePanelsAndTaskScripts(for: mod)
+                    if !parsed.panels.isEmpty || !parsed.taskScripts.isEmpty {
+                        Section {
+                            ForEach(parsed.panels) { panel in
+                                let state = store.panelStates[panel.id]
+                                let isRunning = store.runningScriptNames.contains(panel.scriptName)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack {
+                                        Circle()
+                                            .fill(panelStyleColor(state?.style ?? panel.style))
+                                            .frame(width: 8, height: 8)
+                                        Text(state?.title ?? panel.title)
+                                            .font(.subheadline.weight(.semibold))
+                                        Spacer()
+                                        Button {
+                                            Task {
+                                                if let out = await store.runModuleTaskScript(
+                                                    scriptName: panel.scriptName,
+                                                    panelId: panel.id,
+                                                    fallbackTitle: panel.title
+                                                ) {
+                                                    lastScriptLogs = out.logs
+                                                }
+                                            }
+                                        } label: {
+                                            if isRunning {
+                                                ProgressView().controlSize(.small)
+                                            } else {
+                                                Label("刷新面板", systemImage: "arrow.clockwise")
+                                                    .font(.caption.weight(.semibold))
+                                            }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .disabled(!store.isConnected || !mod.enabled || isRunning)
+                                    }
+
+                                    Text(state?.content ?? (panel.defaultContent.isEmpty ? "连接 VPN 后点击「刷新面板」手动触发脚本并查看结果" : panel.defaultContent))
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                                .padding(.vertical, 4)
+                            }
+
+                            ForEach(parsed.taskScripts) { taskScript in
+                                let isRunning = store.runningScriptNames.contains(taskScript.name)
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(taskScript.name)
+                                            .font(.subheadline.weight(.medium))
+                                        Text(taskScript.detail)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button {
+                                        Task {
+                                            let matchingPanel = parsed.panels.first { $0.scriptName == taskScript.name }
+                                            if let out = await store.runModuleTaskScript(
+                                                scriptName: taskScript.name,
+                                                panelId: matchingPanel?.id,
+                                                fallbackTitle: matchingPanel?.title
+                                            ) {
+                                                lastScriptLogs = out.logs
+                                            }
+                                        }
+                                    } label: {
+                                        if isRunning {
+                                            ProgressView().controlSize(.small)
+                                        } else {
+                                            Label("立即运行", systemImage: "play.fill")
+                                                .font(.caption.weight(.semibold))
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .disabled(!store.isConnected || !mod.enabled || isRunning)
+                                }
+                            }
+
+                            if !lastScriptLogs.isEmpty {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("最近一次执行日志")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Text(lastScriptLogs.joined(separator: "\n"))
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        } header: {
+                            Text("Surge 面板与任务脚本")
+                        } footer: {
+                            Text(store.isConnected
+                                 ? "点击「刷新面板」或「立即运行」将在隧道内实时执行脚本（自动识别蜂窝 pdp_ip0 与 Wi-Fi en0 网络环境）。"
+                                 : "请先在首页连接 VPN 后再手动运行面板或任务脚本；连接及切换蜂窝/Wi-Fi 时 network-changed 脚本也会自动触发。")
+                        }
+                    }
+
                     if store.isConnected, let status = store.moduleStatuses[mod.engineKey] {
                         Section("运行时状态") {
                             LabeledContent("当前生效", value: status.inForce ? "是" : "未生效")
@@ -590,7 +718,16 @@ struct ModuleDetailView: View {
                 }
                 .task {
                     draftArguments = mod.arguments
-                    await reloadIssues(for: mod)
+                    let remoteURLs = ModuleResourceSupport.extractRemoteResourceURLs(from: mod.rawText)
+                    let missingAny = remoteURLs.contains { mod.cachedScripts?[$0]?.isEmpty ?? true }
+                    if missingAny {
+                        await store.syncModuleScripts(moduleId: mod.id, forceRefresh: false, silent: true)
+                    }
+                    if let latest = store.modules.first(where: { $0.id == mod.id }) {
+                        await reloadIssues(for: latest)
+                    } else {
+                        await reloadIssues(for: mod)
+                    }
                 }
             } else {
                 ContentUnavailableView("模块不存在", systemImage: "questionmark.folder")
@@ -601,6 +738,15 @@ struct ModuleDetailView: View {
     private func isBooleanLike(_ val: String) -> Bool {
         let lower = val.lowercased()
         return lower == "true" || lower == "false"
+    }
+
+    private func panelStyleColor(_ style: String) -> Color {
+        switch style.lowercased() {
+        case "good": return .green
+        case "alert", "warning": return .orange
+        case "error": return .red
+        default: return .blue
+        }
     }
 
     private func reloadIssues(for mod: InstalledSurgeModule) async {

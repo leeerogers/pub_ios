@@ -54,6 +54,10 @@ struct DashboardView: View {
                         connectedControlCard
                     }
 
+                    if !store.activeModulePanels.isEmpty {
+                        modulePanelsCard
+                    }
+
                     if !store.isConnected {
                         stoppedIntroCards
                     }
@@ -265,6 +269,89 @@ struct DashboardView: View {
         }
         .padding(14)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    // Surge `[Panel]` Card (e.g. `PO0W 防火墙白名单`)
+    private var modulePanelsCard: some View {
+        let panels = store.activeModulePanels
+        return VStack(alignment: .leading, spacing: 12) {
+            ForEach(Array(panels.enumerated()), id: \.element.id) { index, panel in
+                if index > 0 {
+                    Divider()
+                }
+                let state = store.panelStates[panel.id]
+                let isRunning = store.runningScriptNames.contains(panel.scriptName)
+                let styleTint = surgePanelTint(state?.style ?? panel.style)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "rectangle.3.group.bubble.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(styleTint)
+                        Text(state?.title ?? panel.title)
+                            .font(.subheadline.weight(.bold))
+                            .lineLimit(1)
+                        Spacer()
+
+                        if let updated = state?.updatedAt {
+                            Text(updated.formatted(date: .omitted, time: .shortened))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Button {
+                            let gen = UIImpactFeedbackGenerator(style: .light)
+                            gen.impactOccurred()
+                            Task {
+                                _ = await store.runModuleTaskScript(
+                                    scriptName: panel.scriptName,
+                                    panelId: panel.id,
+                                    fallbackTitle: panel.title
+                                )
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isRunning {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.caption.weight(.bold))
+                                }
+                                Text("刷新")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(styleTint.opacity(0.14), in: Capsule())
+                            .foregroundStyle(styleTint)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!store.isConnected || isRunning)
+                    }
+
+                    Text(
+                        state?.content
+                        ?? (store.isConnected
+                            ? (panel.defaultContent.isEmpty ? "已就绪，点击右上角「刷新」手动更新并查看状态" : panel.defaultContent)
+                            : "连接 VPN 后自动监听网络切换，点击右上角「刷新」可手动执行更新")
+                    )
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private func surgePanelTint(_ style: String) -> Color {
+        switch style.lowercased() {
+        case "good": return .green
+        case "alert", "warning": return .orange
+        case "error": return .red
+        default: return .blue
+        }
     }
 
     // MARK: - Stopped State Intro (`SGUStartStoppedContent`)

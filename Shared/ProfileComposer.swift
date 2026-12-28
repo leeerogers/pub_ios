@@ -93,6 +93,18 @@ enum ProfileComposer {
         return set.sorted()
     }
 
+    static func collectAttachedScripts(from modules: [InstalledSurgeModule]) -> [String: String] {
+        var out: [String: String] = [:]
+        for mod in modules {
+            guard let cached = mod.cachedScripts else { continue }
+            for (url, content) in cached where !content.isEmpty {
+                let attName = ModuleResourceSupport.attachmentFilename(forURL: url)
+                out[attName] = content
+            }
+        }
+        return out
+    }
+
     static func containsTopLevelKey(_ targetKey: String, in yaml: String) -> Bool {
         let normalized = yaml.replacingOccurrences(of: "\r\n", with: "\n")
         for line in normalized.components(separatedBy: "\n") {
@@ -235,15 +247,35 @@ enum ProfileComposer {
         if !modules.isEmpty {
             s += "  modules:\n"
             for mod in modules {
+                var synthesizedText = mod.rawText
+                var moduleAttachments: [String: String] = [:]
+                if let cached = mod.cachedScripts, !cached.isEmpty {
+                    let sortedURLs = cached.keys.sorted { $0.count > $1.count }
+                    for url in sortedURLs {
+                        guard let scriptBody = cached[url], !scriptBody.isEmpty,
+                              synthesizedText.contains(url) else { continue }
+                        let attName = ModuleResourceSupport.attachmentFilename(forURL: url)
+                        synthesizedText = synthesizedText.replacingOccurrences(of: url, with: attName)
+                        moduleAttachments[attName] = attName
+                    }
+                }
+
                 s += "    - name: \(jsonQuoted(mod.engineKey))\n"
                 s += "      enabled: \(mod.enabled ? "true" : "false")\n"
-                s += "      text: \(jsonQuoted(mod.rawText))\n"
+                s += "      text: \(jsonQuoted(synthesizedText))\n"
                 let nonEmptyArgs = mod.arguments.filter { !$0.key.isEmpty }
                 if !nonEmptyArgs.isEmpty {
                     s += "      arguments:\n"
                     for key in nonEmptyArgs.keys.sorted() {
                         let val = nonEmptyArgs[key] ?? ""
                         s += "        \(jsonQuoted(key)): \(jsonQuoted(val))\n"
+                    }
+                }
+                if !moduleAttachments.isEmpty {
+                    s += "      attachments:\n"
+                    for attKey in moduleAttachments.keys.sorted() {
+                        let val = moduleAttachments[attKey] ?? attKey
+                        s += "        \(jsonQuoted(attKey)): \(jsonQuoted(val))\n"
                     }
                 }
             }

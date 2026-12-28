@@ -76,6 +76,9 @@ final class ConcordStore: ObservableObject {
     @Published var caCertificate: ConcordMitmCertificateInfo?
     @Published var moduleStatuses: [String: ConcordMitmModuleStatus] = [:]
     @Published var mitmCaptureAnswer: ConcordMitmQueryAnswer?
+    @Published var panelStates: [String: SurgePanelRuntimeState] = [:]
+    @Published var runningScriptNames: Set<String> = []
+    @Published var syncingModuleIds: Set<UUID> = []
 
     @Published var tailscaleSettings = ManagedTailscaleSettings()
     @Published var tailscaleStatus: ConcordMeshStatus?
@@ -299,6 +302,8 @@ final class ConcordStore: ObservableObject {
             } else {
                 await generateOrRotateMitmCA(silent: true)
             }
+            ModuleResourceSupport.seedInspectorManagedResources(modules: modules, homeURL: localCoreHomeURL)
+            await autoHealMissingModuleScripts()
         } catch {
             // Non-fatal on launch.
         }
@@ -474,6 +479,7 @@ final class ConcordStore: ObservableObject {
             tailscale: tailscaleSettings,
             mcp: mcpSettings
         )
+        let attached = ProfileComposer.collectAttachedScripts(from: modules)
         return TunnelIPC.LaunchConfiguration(
             profileName: activeProfile.name,
             composedYAML: composed,
@@ -483,7 +489,8 @@ final class ConcordStore: ObservableObject {
             caFingerprint: mitmSettings.caFingerprint.isEmpty ? nil : mitmSettings.caFingerprint,
             tailscaleEnabled: tailscaleSettings.overrideProfileMesh && tailscaleSettings.enabled,
             tailscaleInboundTCPPorts: inboundPorts,
-            mcpSettings: mcpSettings
+            mcpSettings: mcpSettings,
+            attachedScripts: attached.isEmpty ? nil : attached
         )
     }
 
@@ -1313,10 +1320,17 @@ final class ConcordStore: ObservableObject {
         return (text, quota, finalName)
     }
 
-    // MARK: - Surge / Loon / QX / Stash Modules & MITM
+    // MARK: - Surge / Loon / QX / Stash Modules, Script Resource Cache & Panels
+
+    var activeModulePanels: [SurgeModulePanelDef] {
+        modules
+            .filter(\.enabled)
+            .flatMap { ModuleResourceSupport.parsePanelsAndTaskScripts(for: $0).panels }
+    }
 
     func inspectModuleText(_ rawText: String, arguments: [String: String] = [:]) async throws -> ConcordMitmModuleView {
         try await ConcordCoreSession.shared.ensureInitialized(homeURL: localCoreHomeURL, workerThreads: 1)
+        ModuleResourceSupport.seedInspectorManagedResources(modules: modules, homeURL: localCoreHomeURL)
         let params: [String: Any] = [
             "text": rawText,
             "arguments": arguments,
@@ -1324,6 +1338,109 @@ final class ConcordStore: ObservableObject {
             "systemVersion": ProcessInfo.processInfo.operatingSystemVersionString
         ]
         return try await ConcordCoreSession.shared.call(method: "mitm.readModule", paramsObject: params)
+    }
+
+    /// Downloads any remote `script-path` / `jq-path` URLs referenced in `rawText` (with jsDelivr mirror fallback),
+    /// merges them with `existingCache`, and seeds `localCoreHomeURL` before returning the updated map.
+    private func prefetchModuleResources(
+        rawText: String,
+        existingCache: [String: String]?,
+        forceRefresh: Bool
+    ) async -> (cache: [String: String], failures: [String]) {
+        let urls = ModuleResourceSupport.extractRemoteResourceURLs(from: rawText)
+        var cache = existingCache ?? [:]
+        cache = cache.filter { urls.contains($0.key) }
+        var failures: [String] = []
+
+        for url in urls {
+            if !forceRefresh, let existing = cache[url], !existing.isEmpty {
+                continue
+            }
+            do {
+                let downloaded = try await ModuleResourceSupport.fetchUTF8WithMirrorFallback(urlString: url)
+                cache[url] = downloaded
+            } catch {
+                failures.append("\(url): \(error.localizedDescription)")
+            }
+        }
+
+        if !cache.isEmpty {
+            let tempMod = InstalledSurgeModule(name: "staging", rawText: rawText, cachedScripts: cache)
+            ModuleResourceSupport.seedInspectorManagedResources(
+                modules: modules + [tempMod],
+                homeURL: localCoreHomeURL
+            )
+        }
+        return (cache, failures)
+    }
+
+    func autoHealMissingModuleScripts() async {
+        var didUpdateAny = false
+        for idx in modules.indices {
+            let urls = ModuleResourceSupport.extractRemoteResourceURLs(from: modules[idx].rawText)
+            guard !urls.isEmpty else { continue }
+            let current = modules[idx].cachedScripts ?? [:]
+            let missing = urls.contains { current[$0]?.isEmpty ?? true }
+            guard missing else { continue }
+
+            let (updatedCache, _) = await prefetchModuleResources(
+                rawText: modules[idx].rawText,
+                existingCache: current,
+                forceRefresh: false
+            )
+            if updatedCache != current {
+                modules[idx].cachedScripts = updatedCache
+                if let view = try? await inspectModuleText(modules[idx].rawText, arguments: modules[idx].arguments) {
+                    modules[idx].issueCount = view.issues.values.reduce(0) { $0 + $1.count }
+                }
+                didUpdateAny = true
+            }
+        }
+        if didUpdateAny {
+            saveState()
+            await hotReloadTunnelIfConnected()
+        }
+    }
+
+    func syncModuleScripts(moduleId: UUID, forceRefresh: Bool = true, silent: Bool = false) async {
+        guard let idx = modules.firstIndex(where: { $0.id == moduleId }) else { return }
+        guard !syncingModuleIds.contains(moduleId) else { return }
+        syncingModuleIds.insert(moduleId)
+        defer { syncingModuleIds.remove(moduleId) }
+
+        let mod = modules[idx]
+        let urls = ModuleResourceSupport.extractRemoteResourceURLs(from: mod.rawText)
+        guard !urls.isEmpty else {
+            if !silent {
+                showBanner("该模块未引用外部脚本资源")
+            }
+            return
+        }
+
+        let (updatedCache, failures) = await prefetchModuleResources(
+            rawText: mod.rawText,
+            existingCache: mod.cachedScripts,
+            forceRefresh: forceRefresh
+        )
+
+        if let currentIdx = modules.firstIndex(where: { $0.id == moduleId }) {
+            modules[currentIdx].cachedScripts = updatedCache
+            ModuleResourceSupport.seedInspectorManagedResources(modules: modules, homeURL: localCoreHomeURL)
+            if let view = try? await inspectModuleText(modules[currentIdx].rawText, arguments: modules[currentIdx].arguments) {
+                modules[currentIdx].issueCount = view.issues.values.reduce(0) { $0 + $1.count }
+            }
+            modules[currentIdx].updatedAt = Date()
+            saveState()
+            await hotReloadTunnelIfConnected()
+        }
+
+        if !silent {
+            if failures.isEmpty {
+                showBanner("已同步 \(updatedCache.count) 个远程脚本资源")
+            } else {
+                errorMessage = "部分脚本拉取失败：\n\(failures.joined(separator: "\n"))"
+            }
+        }
     }
 
     func importModuleFromURL(_ urlString: String) async throws {
@@ -1334,25 +1451,7 @@ final class ConcordStore: ObservableObject {
             throw URLError(.badURL)
         }
 
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
-        req.setValue("Surge iOS/3370 Concord/0.1.1", forHTTPHeaderField: "User-Agent")
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw NSError(
-                domain: "ConcordModule",
-                code: http.statusCode,
-                userInfo: [NSLocalizedDescriptionKey: "下载模块失败 (HTTP \(http.statusCode))"]
-            )
-        }
-        guard let text = String(data: data, encoding: .utf8),
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw NSError(
-                domain: "ConcordModule",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "模块内容为空"]
-            )
-        }
-
+        let text = try await ModuleResourceSupport.fetchUTF8WithMirrorFallback(urlString: trimmed)
         let fallbackName = url.deletingPathExtension().lastPathComponent
         try await saveOrUpdateModule(existingId: nil, fallbackName: fallbackName, sourceURL: trimmed, rawText: text, arguments: [:])
     }
@@ -1364,6 +1463,13 @@ final class ConcordStore: ObservableObject {
         rawText: String,
         arguments: [String: String]
     ) async throws {
+        let priorCache = existingId.flatMap { id in modules.first(where: { $0.id == id })?.cachedScripts }
+        let (prefetchedScripts, _) = await prefetchModuleResources(
+            rawText: rawText,
+            existingCache: priorCache,
+            forceRefresh: false
+        )
+
         let view = try await inspectModuleText(rawText, arguments: arguments)
 
         var mergedArgs = arguments
@@ -1396,6 +1502,7 @@ final class ConcordStore: ObservableObject {
             modules[idx].rewriteCount = rewriteLines
             modules[idx].asksConsent = view.asksConsent
             modules[idx].issueCount = issueTotal
+            modules[idx].cachedScripts = prefetchedScripts.isEmpty ? nil : prefetchedScripts
             modules[idx].updatedAt = Date()
         } else {
             let item = InstalledSurgeModule(
@@ -1414,11 +1521,13 @@ final class ConcordStore: ObservableObject {
                 rewriteCount: rewriteLines,
                 asksConsent: view.asksConsent,
                 issueCount: issueTotal,
-                updatedAt: Date()
+                updatedAt: Date(),
+                cachedScripts: prefetchedScripts.isEmpty ? nil : prefetchedScripts
             )
             modules.append(item)
         }
 
+        ModuleResourceSupport.seedInspectorManagedResources(modules: modules, homeURL: localCoreHomeURL)
         saveState()
         await hotReloadTunnelIfConnected()
     }
@@ -1438,14 +1547,17 @@ final class ConcordStore: ObservableObject {
         var updatedCount = 0
         for id in remoteIds {
             guard let mod = modules.first(where: { $0.id == id }),
-                  let urlStr = mod.sourceURL,
-                  let url = URL(string: urlStr) else { continue }
-            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-            req.setValue("Surge iOS/3370 Concord/0.1.1", forHTTPHeaderField: "User-Agent")
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
-               (resp as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
-               let text = String(data: data, encoding: .utf8),
+                  let urlStr = mod.sourceURL else { continue }
+            if let text = try? await ModuleResourceSupport.fetchUTF8WithMirrorFallback(urlString: urlStr),
                !text.isEmpty {
+                let (refreshedScripts, _) = await prefetchModuleResources(
+                    rawText: text,
+                    existingCache: mod.cachedScripts,
+                    forceRefresh: true
+                )
+                if let idx = modules.firstIndex(where: { $0.id == id }) {
+                    modules[idx].cachedScripts = refreshedScripts.isEmpty ? nil : refreshedScripts
+                }
                 try? await saveOrUpdateModule(
                     existingId: mod.id,
                     fallbackName: mod.name,
@@ -1460,7 +1572,7 @@ final class ConcordStore: ObservableObject {
             _ = try? await callTunnelRPC(method: "mitm.fetchModule", params: [:])
             await refreshModuleStatuses()
         }
-        showBanner("已更新 \(updatedCount) 个远程模块")
+        showBanner("已更新 \(updatedCount) 个远程模块及脚本")
     }
 
     func deleteModules(at offsets: IndexSet) async {
@@ -1483,17 +1595,83 @@ final class ConcordStore: ObservableObject {
     }
 
     func refetchModuleScripts(engineKey: String?) async {
-        guard isConnected else { return }
-        var params: [String: Any] = [:]
-        if let engineKey {
-            params["name"] = engineKey
+        if let engineKey,
+           let matched = modules.first(where: { $0.engineKey == engineKey }) {
+            await syncModuleScripts(moduleId: matched.id, forceRefresh: true, silent: false)
+        } else {
+            for mod in modules {
+                await syncModuleScripts(moduleId: mod.id, forceRefresh: true, silent: true)
+            }
+            showBanner("全部模块远程脚本资源已同步")
         }
-        do {
-            _ = try await callTunnelRPC(method: "mitm.fetchModule", params: params)
+        if isConnected {
+            var params: [String: Any] = [:]
+            if let engineKey {
+                params["name"] = engineKey
+            }
+            _ = try? await callTunnelRPC(method: "mitm.fetchModule", params: params)
             await refreshModuleStatuses()
-            showBanner("远程脚本资源已同步")
+        }
+    }
+
+    @discardableResult
+    func runModuleTaskScript(scriptName: String, panelId: String? = nil, fallbackTitle: String? = nil) async -> ConcordMitmScriptOutput? {
+        guard isConnected else {
+            errorMessage = "请先启动 VPN 隧道后再运行模块脚本"
+            return nil
+        }
+        guard !runningScriptNames.contains(scriptName) else { return nil }
+        runningScriptNames.insert(scriptName)
+        defer { runningScriptNames.remove(scriptName) }
+
+        do {
+            let resp: ConcordMitmScriptRunResponse = try await callTunnelDecoded(
+                method: "mitm.runScript",
+                params: ["name": scriptName]
+            )
+            let out = resp.result
+            if let panelId {
+                var parsedTitle = fallbackTitle ?? scriptName
+                var parsedContent = out.result
+                var parsedStyle = out.error.isEmpty ? "info" : "error"
+
+                if let data = out.result.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if let t = obj["title"] as? String, !t.isEmpty {
+                        parsedTitle = t
+                    }
+                    if let c = obj["content"] as? String, !c.isEmpty {
+                        parsedContent = c
+                    }
+                    if let s = obj["style"] as? String, !s.isEmpty {
+                        parsedStyle = s
+                    }
+                }
+                if parsedContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    parsedContent = out.error.isEmpty
+                        ? (out.logs.isEmpty ? "脚本执行完成" : out.logs.joined(separator: "\n"))
+                        : out.error
+                }
+
+                panelStates[panelId] = SurgePanelRuntimeState(
+                    title: parsedTitle,
+                    content: parsedContent,
+                    style: parsedStyle,
+                    logs: out.logs,
+                    error: out.error.isEmpty ? nil : out.error,
+                    updatedAt: Date()
+                )
+            }
+
+            if !out.error.isEmpty {
+                errorMessage = "脚本「\(scriptName)」执行报错：\(out.error)"
+            } else {
+                showBanner("已执行「\(scriptName)」")
+            }
+            return out
         } catch {
-            errorMessage = "拉取模块脚本失败：\(error.localizedDescription)"
+            errorMessage = "运行脚本「\(scriptName)」失败：\(error.localizedDescription)"
+            return nil
         }
     }
 

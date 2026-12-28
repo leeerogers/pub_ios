@@ -14,6 +14,7 @@ enum TunnelIPC {
         var tailscaleEnabled: Bool
         var tailscaleInboundTCPPorts: [Int]
         var mcpSettings: ManagedMcpSettings
+        var attachedScripts: [String: String]? = nil
     }
 
     struct RuntimeSnapshot: Codable, Equatable {

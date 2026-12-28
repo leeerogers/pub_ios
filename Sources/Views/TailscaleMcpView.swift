@@ -597,6 +597,7 @@ struct McpServerConfigView: View {
             ("concord_get_logs", "按级别与关键字过滤读取内核实时日志"),
             ("concord_mitm_status", "查看 MITM CA 根证书与 Surge 模块运行生效状态"),
             ("concord_mitm_fetch_modules", "重新拉取模块引用的远程 JS 脚本资源"),
+            ("concord_mitm_run_script", "手动触发运行模块内的定时、事件或 Panel 面板脚本并返回日志结果"),
             ("concord_mitm_query_captures", "查询拦截的 HTTP/HTTPS 抓包摘要"),
             ("concord_mitm_get_exchange", "查看指定抓包 ID 的完整 Header、改写轨迹与解码 Body"),
             ("concord_export_captures_har", "将已捕获的 HTTP/HTTPS 报文导出为标准 HAR 1.2 JSON"),

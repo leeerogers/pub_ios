@@ -14,6 +14,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var latestTailscaleBrief: TailscaleRuntimeBrief?
     private var isTailscaleConfigured = false
     private var lastRuntimeError: String?
+    private var activeLaunchConfig: TunnelIPC.LaunchConfiguration?
+    private var lastPhysicalSnapshot: PhysicalNetworkSnapshot?
 
     private var trafficSub: ConcordCoreSession.StreamSubscription?
     private var connectionSub: ConcordCoreSession.StreamSubscription?
@@ -71,6 +73,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         latestTailscaleBrief = nil
         isTailscaleConfigured = false
         lastRuntimeError = nil
+        activeLaunchConfig = nil
+        lastPhysicalSnapshot = nil
         stateLock.unlock()
 
         let physicalResolvers = Self.readSystemDNSResolvers()
@@ -174,6 +178,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             }
 
             stage = "应用分流配置"
+            let physSnap = ModuleResourceSupport.writeTunnelAttachedScripts(
+                launchConfig.attachedScripts ?? [:],
+                toHome: homeURL,
+                path: nil
+            )
+            stateLock.lock()
+            activeLaunchConfig = launchConfig
+            lastPhysicalSnapshot = physSnap
+            stateLock.unlock()
+
             let applyResult = try await ConcordCoreSession.shared.applyWholeProfile(
                 homeURL: homeURL,
                 yamlText: launchConfig.composedYAML,
@@ -229,6 +243,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             )
 
             await startTelemetryStreams(watchTailscale: launchConfig.tailscaleEnabled)
+
+            // Fire initial `network-changed` event once MITM task runner & utun are both live
+            // (triggers event scripts such as `po0w.sgmodule` firewall whitelist sync on connect).
+            try? await ConcordCoreSession.shared.callVoid(
+                method: "network.update",
+                paramsObject: ["interfaceChanged": false],
+                timeoutSeconds: 8
+            )
         } catch {
             throw NSError(
                 domain: "app.concord.ios.tunnel",
@@ -263,6 +285,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             do {
                 let homeURL = homeDirectoryURL
                 _ = SharedKeychain.restoreMitmCAFromKeychain(toHome: homeURL)
+                let physSnap = ModuleResourceSupport.writeTunnelAttachedScripts(
+                    config.attachedScripts ?? [:],
+                    toHome: homeURL,
+                    path: pathMonitor?.currentPath
+                )
                 mcpServer.apply(settings: config.mcpSettings)
 
                 let res = try await ConcordCoreSession.shared.applyWholeProfile(
@@ -276,6 +303,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     tailscaleInboundTCPPorts: config.tailscaleInboundTCPPorts
                 )
                 stateLock.lock()
+                activeLaunchConfig = config
+                lastPhysicalSnapshot = physSnap
                 latestWarnings = res.warnings
                 isTailscaleConfigured = config.tailscaleEnabled
                 if !config.tailscaleEnabled {
@@ -588,21 +617,50 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         pathMonitor?.cancel()
         let monitor = NWPathMonitor()
         var isFirstUpdate = true
-        monitor.pathUpdateHandler = { path in
+        monitor.pathUpdateHandler = { [weak self] path in
             if isFirstUpdate {
                 isFirstUpdate = false
                 return
             }
-            guard path.status == .satisfied else { return }
+            guard let self, path.status == .satisfied else { return }
             Task {
-                try? await ConcordCoreSession.shared.callVoid(
-                    method: "network.update",
-                    paramsObject: ["interfaceChanged": true]
-                )
+                await self.handlePhysicalPathChanged(path)
             }
         }
         monitor.start(queue: monitorQueue)
         pathMonitor = monitor
+    }
+
+    private func handlePhysicalPathChanged(_ path: NWPath) async {
+        stateLock.lock()
+        let cfg = activeLaunchConfig
+        let prevSnap = lastPhysicalSnapshot
+        stateLock.unlock()
+
+        if let cfg, let attached = cfg.attachedScripts, !attached.isEmpty {
+            let homeURL = homeDirectoryURL
+            let newSnap = ModuleResourceSupport.writeTunnelAttachedScripts(attached, toHome: homeURL, path: path)
+            if newSnap != prevSnap {
+                stateLock.lock()
+                lastPhysicalSnapshot = newSnap
+                stateLock.unlock()
+                _ = try? await ConcordCoreSession.shared.applyWholeProfile(
+                    homeURL: homeURL,
+                    yamlText: cfg.composedYAML,
+                    selections: cfg.selections,
+                    mitmCapture: cfg.mitmCapture,
+                    mitmTrustedCaFingerprint: cfg.caFingerprint,
+                    testURL: cfg.networkOptions.delayTestURL,
+                    delayTestTimeoutMs: cfg.networkOptions.delayTestTimeoutMs,
+                    tailscaleInboundTCPPorts: cfg.tailscaleInboundTCPPorts
+                )
+            }
+        }
+
+        try? await ConcordCoreSession.shared.callVoid(
+            method: "network.update",
+            paramsObject: ["interfaceChanged": true]
+        )
     }
 
     private func stopStreamsOnly() {
