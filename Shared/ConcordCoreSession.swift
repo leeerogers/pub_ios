@@ -625,7 +625,7 @@ final class ConcordCoreSession: @unchecked Sendable {
                 }
             }
 
-            let (handler, resyncHandler): (([Data]) -> Void, (() -> Void)?)? = lock.withLock {
+            let matchedHandler: (([Data]) -> Void, (() -> Void)?)? = lock.withLock {
                 if isResync {
                     let h = streamHandlers.removeValue(forKey: subId)
                     let rh = streamResyncHandlers.removeValue(forKey: subId)
@@ -654,7 +654,7 @@ final class ConcordCoreSession: @unchecked Sendable {
                 return nil
             }
 
-            guard let matchedHandler = handler else { return }
+            guard let matchedHandler else { return }
             let (activeHandler, activeResync) = matchedHandler
             if !encodedEvents.isEmpty {
                 activeHandler(encodedEvents)
