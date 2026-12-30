@@ -22,4 +22,8 @@ Resources/geoip.metadb
 *.cer
 *.csr
 *.key
+*.pem
 *.mobileprovision
+.env
+.env.*
+.swiftpm/

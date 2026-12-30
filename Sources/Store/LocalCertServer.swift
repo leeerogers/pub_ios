@@ -1,25 +1,39 @@
 import Foundation
 import Network
+import UIKit
 
 /// Ephemeral loopback HTTP server (`127.0.0.1:<ephemeral>`) that serves an Apple `.mobileconfig`
-/// Root Certificate profile so Safari can trigger iOS's native one-tap "Profile Downloaded" installation prompt.
-final class LocalCertServer {
+/// Root Certificate profile so Safari triggers iOS's native one-tap "已下载描述文件" installation prompt.
+final class LocalCertServer: @unchecked Sendable {
     static let shared = LocalCertServer()
 
     private var listener: NWListener?
     private var activePort: UInt16 = 0
     private var currentCertInfo: ConcordMitmCertificateInfo?
+    private var currentDER: Data?
     private var autoStopWorkItem: DispatchWorkItem?
+    private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
     private let queue = DispatchQueue(label: "app.concord.ios.certserver")
 
     private init() {}
 
     func startServing(certificate: ConcordMitmCertificateInfo) async throws -> URL {
-        currentCertInfo = certificate
+        guard let derData = Self.pemToDER(certificate.pem), !derData.isEmpty else {
+            throw NSError(
+                domain: "app.concord.ios.certserver",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "CA 证书 PEM 内容无效，无法编码为系统描述文件"]
+            )
+        }
+
+        await beginBackgroundKeepAlive()
 
         let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
             queue.async {
-                self.stopInternal()
+                self.stopInternal(keepBackgroundTask: true)
+                self.currentCertInfo = certificate
+                self.currentDER = derData
+
                 do {
                     let params = NWParameters.tcp
                     params.acceptLocalOnly = true
@@ -33,17 +47,26 @@ final class LocalCertServer {
                     nwListener.stateUpdateHandler = { [weak self] state in
                         switch state {
                         case .ready:
-                            if !resumed, let assignedPort = nwListener.port?.rawValue, assignedPort > 0 {
-                                resumed = true
+                            guard !resumed else { return }
+                            resumed = true
+                            if let assignedPort = nwListener.port?.rawValue, assignedPort > 0 {
                                 self?.activePort = assignedPort
                                 continuation.resume(returning: assignedPort)
+                            } else {
+                                continuation.resume(throwing: URLError(.cannotConnectToHost))
+                                self?.stopInternal(keepBackgroundTask: false)
                             }
                         case .failed(let err):
                             if !resumed {
                                 resumed = true
                                 continuation.resume(throwing: err)
                             }
-                            self?.stopInternal()
+                            self?.stopInternal(keepBackgroundTask: false)
+                        case .cancelled:
+                            if !resumed {
+                                resumed = true
+                                continuation.resume(throwing: CancellationError())
+                            }
                         default:
                             break
                         }
@@ -53,11 +76,12 @@ final class LocalCertServer {
                     nwListener.start(queue: self.queue)
 
                     let stopTask = DispatchWorkItem { [weak self] in
-                        self?.stopInternal()
+                        self?.stopInternal(keepBackgroundTask: false)
                     }
                     self.autoStopWorkItem = stopTask
                     self.queue.asyncAfter(deadline: .now() + 180, execute: stopTask)
                 } catch {
+                    self.stopInternal(keepBackgroundTask: false)
                     continuation.resume(throwing: error)
                 }
             }
@@ -69,44 +93,97 @@ final class LocalCertServer {
         return url
     }
 
+    @MainActor
+    private func beginBackgroundKeepAlive() {
+        endBackgroundKeepAlive()
+        bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "ConcordCertProfileServer") { [weak self] in
+            self?.queue.async {
+                self?.stopInternal(keepBackgroundTask: false)
+            }
+        }
+    }
+
+    @MainActor
+    private func endBackgroundKeepAlive() {
+        if bgTaskId != .invalid {
+            let old = bgTaskId
+            bgTaskId = .invalid
+            UIApplication.shared.endBackgroundTask(old)
+        }
+    }
+
     private func handleConnection(_ connection: NWConnection) {
         connection.start(queue: queue)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, _, _ in
+        readHTTPHeader(on: connection, accumulated: Data())
+    }
+
+    private func readHTTPHeader(on connection: NWConnection, accumulated: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] chunk, _, isComplete, error in
             guard let self else {
                 connection.cancel()
                 return
             }
-            let reqText = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-            let firstLine = reqText.components(separatedBy: "\r\n").first ?? ""
+            if error != nil {
+                connection.cancel()
+                return
+            }
+            var buffer = accumulated
+            if let chunk, !chunk.isEmpty {
+                buffer.append(chunk)
+            }
+            let marker = Data("\r\n\r\n".utf8)
+            if buffer.range(of: marker) == nil && !isComplete && buffer.count < 16384 {
+                self.readHTTPHeader(on: connection, accumulated: buffer)
+                return
+            }
 
-            guard let cert = self.currentCertInfo else {
+            let reqText = String(data: buffer, encoding: .utf8) ?? ""
+            let firstLine = reqText.components(separatedBy: "\r\n").first ?? ""
+            let parts = firstLine.split(separator: " ")
+            let method = parts.first.map(String.init)?.uppercased() ?? "GET"
+            let rawPath = parts.count > 1 ? String(parts[1]) : "/"
+            let cleanPath = rawPath.split(separator: "?").first.map(String.init) ?? "/"
+            let isHead = (method == "HEAD")
+
+            guard let cert = self.currentCertInfo, let derData = self.currentDER else {
                 self.sendHTTPResponse(
                     on: connection,
                     status: "404 Not Found",
                     contentType: "text/plain; charset=utf-8",
-                    filename: nil,
-                    body: Data("MITM CA not generated".utf8)
+                    body: Data("MITM CA not generated".utf8),
+                    headOnly: isHead,
+                    didServeProfile: false
                 )
                 return
             }
 
-            if firstLine.contains("/concord-ca.crt") {
-                let derOrPem = Self.pemToDER(cert.pem) ?? Data(cert.pem.utf8)
+            if cleanPath == "/concord-ca.crt" {
                 self.sendHTTPResponse(
                     on: connection,
                     status: "200 OK",
                     contentType: "application/x-x509-ca-cert",
-                    filename: "Concord-MITM-CA.crt",
-                    body: derOrPem
+                    body: derData,
+                    headOnly: isHead,
+                    didServeProfile: true
                 )
-            } else {
-                let mobileconfig = Self.buildMobileConfig(for: cert)
+            } else if cleanPath == "/concord-mitm-ca.mobileconfig" || cleanPath == "/" {
+                let mobileconfig = Self.buildMobileConfig(for: cert, derData: derData)
                 self.sendHTTPResponse(
                     on: connection,
                     status: "200 OK",
                     contentType: "application/x-apple-aspen-config",
-                    filename: "Concord-MITM-CA.mobileconfig",
-                    body: mobileconfig
+                    body: mobileconfig,
+                    headOnly: isHead,
+                    didServeProfile: !isHead
+                )
+            } else {
+                self.sendHTTPResponse(
+                    on: connection,
+                    status: "404 Not Found",
+                    contentType: "text/plain; charset=utf-8",
+                    body: Data("Not Found".utf8),
+                    headOnly: isHead,
+                    didServeProfile: false
                 )
             }
         }
@@ -116,31 +193,44 @@ final class LocalCertServer {
         on connection: NWConnection,
         status: String,
         contentType: String,
-        filename: String?,
-        body: Data
+        body: Data,
+        headOnly: Bool,
+        didServeProfile: Bool
     ) {
         var header = "HTTP/1.1 \(status)\r\n"
         header += "Content-Type: \(contentType)\r\n"
-        if let filename {
-            header += "Content-Disposition: attachment; filename=\"\(filename)\"\r\n"
-        }
         header += "Content-Length: \(body.count)\r\n"
         header += "Cache-Control: no-store\r\n"
         header += "Connection: close\r\n\r\n"
 
         var payload = Data(header.utf8)
-        payload.append(body)
-        connection.send(content: payload, completion: .contentProcessed { _ in
+        if !headOnly {
+            payload.append(body)
+        }
+        connection.send(content: payload, completion: .contentProcessed { [weak self] _ in
             connection.cancel()
+            if didServeProfile {
+                // Keep server alive briefly in case Safari makes a follow-up fetch, then release background task.
+                self?.queue.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+                    Task { @MainActor in
+                        self?.endBackgroundKeepAlive()
+                    }
+                }
+            }
         })
     }
 
-    private func stopInternal() {
+    private func stopInternal(keepBackgroundTask: Bool) {
         autoStopWorkItem?.cancel()
         autoStopWorkItem = nil
         listener?.cancel()
         listener = nil
         activePort = 0
+        if !keepBackgroundTask {
+            Task { @MainActor [weak self] in
+                self?.endBackgroundKeepAlive()
+            }
+        }
     }
 
     static func pemToDER(_ pem: String) -> Data? {
@@ -149,13 +239,14 @@ final class LocalCertServer {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && !$0.hasPrefix("-----") }
             .joined()
+        guard !base64Body.isEmpty else { return nil }
         return Data(base64Encoded: base64Body)
     }
 
-    static func buildMobileConfig(for cert: ConcordMitmCertificateInfo) -> Data {
-        let derData = pemToDER(cert.pem) ?? Data(cert.pem.utf8)
+    static func buildMobileConfig(for cert: ConcordMitmCertificateInfo, derData: Data) -> Data {
         let certBase64 = derData.base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed])
-        let shortFP = String(cert.fingerprint.prefix(16)).uppercased()
+        let hexOnly = cert.fingerprint.filter(\.isHexDigit)
+        let shortFP = String((hexOnly.isEmpty ? "CONCORDCA" : hexOnly).prefix(16)).uppercased()
         let certUUID = deterministicUUID(seed: "cert-\(cert.fingerprint)")
         let profileUUID = deterministicUUID(seed: "profile-\(cert.fingerprint)")
 
@@ -215,6 +306,7 @@ final class LocalCertServer {
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&apos;")
     }
 
     private static func deterministicUUID(seed: String) -> String {

@@ -1,10 +1,9 @@
 import SwiftUI
 import UIKit
 
-/// Surge 6.11 `SGUConfigureRootViewController` ("配置" Tab):
-/// Vertical stack of Surge's signature feature cards (`SGUCardView`), each combining a subtle
-/// top-trailing semantic color wash, clear one-sentence purpose copy, instant master switch,
-/// and bottom capsule sub-action pills.
+/// Configure Tab (`配置`):
+/// Vertical stack of feature cards combining a subtle top-trailing semantic color wash,
+/// clear purpose copy, instant master switch, and bottom capsule sub-action pills.
 struct ConfigureView: View {
     @EnvironmentObject private var store: ConcordStore
     @State private var editingActiveProfile = false
@@ -45,6 +44,8 @@ struct ConfigureView: View {
                     ProfilesView()
                 case .modules:
                     ModulesManagerView()
+                case .moduleDetail(let id):
+                    ModuleDetailView(moduleId: id)
                 case .mitm:
                     MitmConfigView()
                 case .tailscale:
@@ -82,7 +83,7 @@ struct ConfigureView: View {
                             .font(.headline)
                             .lineLimit(1)
                         Text(store.activeProfile.subscriptionURL != nil ? "订阅" : "本地")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Color.blue.opacity(0.14), in: Capsule())
@@ -98,19 +99,37 @@ struct ConfigureView: View {
                 Button {
                     Task { await store.toggleTunnel() }
                 } label: {
-                    Text(store.isConnected ? "停止" : "启动")
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(store.isConnected ? Color.red.opacity(0.14) : Color.green.opacity(0.16), in: Capsule())
-                        .foregroundStyle(store.isConnected ? .red : .green)
+                    HStack(spacing: 5) {
+                        if store.isBusy || store.isTransitioning {
+                            ProgressView().controlSize(.mini)
+                            Text(store.statusTitle)
+                        } else {
+                            Text(store.isConnected ? "停止" : "启动")
+                        }
+                    }
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+                    .background(
+                        (store.isBusy || store.isTransitioning)
+                            ? Color.orange.opacity(0.15)
+                            : (store.isConnected ? Color.red.opacity(0.14) : Color.green.opacity(0.16)),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(
+                        (store.isBusy || store.isTransitioning)
+                            ? .orange
+                            : (store.isConnected ? .red : .green)
+                    )
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(store.isBusy)
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 NavigationLink(value: ConfigureRoute.profiles) {
-                    cardActionPill(title: "配置列表 (\(store.profiles.count))", icon: "folder")
+                    cardActionPill(title: "配置与订阅 (\(store.profiles.count))", icon: "folder")
                 }
                 .buttonStyle(.plain)
 
@@ -128,6 +147,7 @@ struct ConfigureView: View {
                         cardActionPill(title: "更新订阅", icon: "arrow.triangle.2.circlepath")
                     }
                     .buttonStyle(.plain)
+                    .disabled(store.isBusy)
                 }
             }
         }
@@ -135,7 +155,7 @@ struct ConfigureView: View {
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
-    // MARK: - 2. Surge `Outbound Mode` Card (`outbound.heic` equivalent)
+    // MARK: - 2. Outbound Mode Card
 
     private var outboundModeCard: some View {
         SurgeFeatureCardContainer(tint: .blue) {
@@ -165,16 +185,16 @@ struct ConfigureView: View {
                     )
                 }
 
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     Button {
                         store.selectedTab = .policy
                     } label: {
-                        cardActionPill(title: "策略组", icon: "point.3.connected.trianglepath.dotted")
+                        cardActionPill(title: "策略组", icon: "point.3.filled.connected.trianglepath.dotted")
                     }
                     .buttonStyle(.plain)
 
                     NavigationLink(value: ConfigureRoute.rules) {
-                        cardActionPill(title: "规则列表", icon: "list.bullet.indent")
+                        cardActionPill(title: "生效规则表", icon: "list.bullet.indent")
                     }
                     .buttonStyle(.plain)
                 }
@@ -202,17 +222,18 @@ struct ConfigureView: View {
                 }
                 Spacer()
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
             .background(
                 isSelected ? Color.blue.opacity(0.10) : Color(.tertiarySystemGroupedBackground),
                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
             )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - 3. Tailscale Mesh Card (Surge `Ponte` position)
+    // MARK: - 3. Tailscale Mesh Card
 
     private var tailscaleMeshCard: some View {
         let brief = store.runtimeSnapshot?.tailscaleBrief
@@ -220,7 +241,7 @@ struct ConfigureView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     cardIconBadge("point.3.filled.connected.trianglepath.dotted", tint: .teal)
-                    Text("Tailscale 私有组网")
+                    Text("Tailscale 组网")
                         .font(.headline)
                     Spacer()
                     Toggle(
@@ -241,7 +262,7 @@ struct ConfigureView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                if store.tailscaleSettings.enabled, let ip = brief?.ipv4 {
+                if store.isConnected && store.tailscaleSettings.enabled, let ip = brief?.ipv4 {
                     HStack(spacing: 6) {
                         Circle().fill(Color.green).frame(width: 6, height: 6)
                         Text("本机 \(ip) · 在线设备 \(brief?.onlinePeers ?? 0) 台")
@@ -250,7 +271,7 @@ struct ConfigureView: View {
                     }
                 }
 
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     NavigationLink(value: ConfigureRoute.tailscale) {
                         cardActionPill(title: "设备与设置", icon: "laptopcomputer.and.iphone")
                     }
@@ -260,7 +281,7 @@ struct ConfigureView: View {
         }
     }
 
-    // MARK: - 4. HTTP Capture Card (`replica.heic` equivalent)
+    // MARK: - 4. HTTP Capture Card
 
     private var httpCaptureCard: some View {
         let heldCount = store.mitmCaptureAnswer?.held ?? 0
@@ -286,16 +307,16 @@ struct ConfigureView: View {
                     .tint(.purple)
                 }
 
-                Text("记录请求并捕获 HTTP Header 与解码后的 Body 内容以供查看、复制 cURL 或导出标准 HAR 文件。")
+                Text("记录请求并捕获 HTTP Header 与解码后的 Body 内容以供查看、复制 cURL 或导出标准 HAR 1.2 文件。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     Button {
                         store.navigateToUtilities(.requests)
                     } label: {
                         cardActionPill(
-                            title: heldCount > 0 ? "查看捕获 (\(heldCount))" : "最近的请求",
+                            title: heldCount > 0 ? "最近的请求 (\(heldCount))" : "最近的请求",
                             icon: "magnifyingglass"
                         )
                     }
@@ -304,7 +325,7 @@ struct ConfigureView: View {
                     Button {
                         store.navigateToUtilities(.connections)
                     } label: {
-                        cardActionPill(title: "活跃连接", icon: "arrow.left.arrow.right")
+                        cardActionPill(title: "活动连接", icon: "arrow.left.arrow.right")
                     }
                     .buttonStyle(.plain)
                 }
@@ -312,7 +333,7 @@ struct ConfigureView: View {
         }
     }
 
-    // MARK: - 5. MitM Card (`mitm.heic` equivalent)
+    // MARK: - 5. MitM Card
 
     private var mitmDecryptionCard: some View {
         SurgeFeatureCardContainer(tint: .orange) {
@@ -336,7 +357,7 @@ struct ConfigureView: View {
                     .tint(.orange)
                 }
 
-                Text("解密 HTTPS 流量，以查看和重写其中的请求。")
+                Text("解密 HTTPS 流量，以查看和重写其中的请求（启用带 [MITM] 的模块时会自动协同生效）。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -344,15 +365,31 @@ struct ConfigureView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
-                        Text("尚未生成 CA 根证书，请先配置并安装信任。")
+                        Text("尚未生成 CA 根证书，请先生成并安装信任。")
                             .font(.caption2)
                             .foregroundStyle(.orange)
                     }
+                } else if !store.isCaTrustedBySystem {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .foregroundStyle(.orange)
+                        Text("CA 根证书尚未在系统「证书信任设置」中开启完全信任。")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.seal.fill")
+                            .foregroundStyle(.green)
+                        Text("Concord CA 根证书已获系统完全信任")
+                            .font(.caption2)
+                            .foregroundStyle(.green)
+                    }
                 }
 
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     NavigationLink(value: ConfigureRoute.mitm) {
-                        cardActionPill(title: "主机名 (\(store.mitmSettings.hostnames.count))", icon: "globe")
+                        cardActionPill(title: "设置与主机名 (\(store.mitmSettings.hostnames.count))", icon: "gearshape")
                     }
                     .buttonStyle(.plain)
 
@@ -362,17 +399,12 @@ struct ConfigureView: View {
                         cardActionPill(title: "安装 CA 证书", icon: "checkmark.seal")
                     }
                     .buttonStyle(.plain)
-
-                    NavigationLink(value: ConfigureRoute.mitm) {
-                        cardActionPill(title: "设置", icon: "gearshape")
-                    }
-                    .buttonStyle(.plain)
                 }
             }
         }
     }
 
-    // MARK: - 6. Modules Card (`module.heic` + `rewrite.heic` + `scripting.heic` unified)
+    // MARK: - 6. Modules Card
 
     private var modulesFeatureCard: some View {
         let enabledCount = store.modules.filter(\.enabled).count
@@ -399,19 +431,23 @@ struct ConfigureView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                if enabledCount > 0 {
+                if !store.mitmSettings.overrideProfileMitm && enabledCount > 0 {
+                    Text("注意：当前已关闭客户端 MitM/模块接管，客户端模块暂未注入。")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                } else if enabledCount > 0 {
                     Text("当前注入：\(totalRules) 条规则 · \(totalRewrites) 条重写 · \(totalScripts) 个脚本")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.indigo)
                 }
 
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     NavigationLink(value: ConfigureRoute.modules) {
-                        cardActionPill(title: "模块管理", icon: "puzzlepiece.extension")
+                        cardActionPill(title: "模块", icon: "puzzlepiece.extension")
                     }
                     .buttonStyle(.plain)
 
-                    if store.isConnected && enabledCount > 0 {
+                    if enabledCount > 0 {
                         Button {
                             Task { await store.refetchModuleScripts(engineKey: nil) }
                         } label: {
@@ -431,7 +467,7 @@ struct ConfigureView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     cardIconBadge("terminal.fill", tint: .pink)
-                    Text("AI 集成 (MCP 服务器)")
+                    Text("AI 集成")
                         .font(.headline)
                     Spacer()
                     Toggle(
@@ -448,13 +484,13 @@ struct ConfigureView: View {
                     .tint(.pink)
                 }
 
-                Text("允许 Claude Code、Codex、Hermes 等 AI 智能体通过 PacketTunnel 常驻端点 \(store.mcpEndpointURLString) 查看和控制 Concord。")
+                Text("允许 Claude Code、Codex、Hermes 等 AI 智能体通过后台端点 \(store.mcpEndpointURLString)（内置 29 个工具）查看和控制 Concord。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     NavigationLink(value: ConfigureRoute.mcp) {
-                        cardActionPill(title: "MCP 设置", icon: "key.fill")
+                        cardActionPill(title: "AI 集成", icon: "key.fill")
                     }
                     .buttonStyle(.plain)
 
@@ -478,7 +514,7 @@ struct ConfigureView: View {
         }
     }
 
-    // MARK: - 8. DNS & Userspace TUN Stack Card (`dns.heic` equivalent)
+    // MARK: - 8. DNS & Userspace TUN Stack Card
 
     private var dnsAndStackCard: some View {
         SurgeFeatureCardContainer(tint: .cyan) {
@@ -488,7 +524,7 @@ struct ConfigureView: View {
                     Text("DNS 与用户态协议栈")
                         .font(.headline)
                     Spacer()
-                    Text("\(store.networkOptions.congestionController.uppercased()) · MTU \(store.networkOptions.mtu)")
+                    Text("\(store.effectiveCongestionController.uppercased()) · MTU \(store.effectiveMTU)")
                         .font(.caption2.monospaced().weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
@@ -497,9 +533,9 @@ struct ConfigureView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     NavigationLink(value: ConfigureRoute.networkStack) {
-                        cardActionPill(title: "协议栈设置", icon: "slider.horizontal.3")
+                        cardActionPill(title: "协议栈与测速设置", icon: "slider.horizontal.3")
                     }
                     .buttonStyle(.plain)
 
@@ -528,7 +564,9 @@ struct ConfigureView: View {
             Text("更多设置 ›")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(Color.accentColor)
-                .padding(.vertical, 6)
+                .padding(.vertical, 10)
+                .padding(.horizontal, 16)
+                .contentShape(Rectangle())
         }
     }
 
@@ -543,19 +581,21 @@ struct ConfigureView: View {
     private func cardActionPill(title: String, icon: String) -> some View {
         HStack(spacing: 5) {
             Image(systemName: icon)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.caption.weight(.semibold))
             Text(title)
                 .font(.caption.weight(.semibold))
                 .lineLimit(1)
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(minHeight: 36)
         .background(Color(.tertiarySystemFill), in: Capsule())
         .foregroundStyle(.primary)
+        .contentShape(Rectangle())
     }
 }
 
-/// Subtle Surge-style card surface with an understated top-trailing ambient wash.
+/// Subtle card surface with an understated top-trailing ambient wash.
 struct SurgeFeatureCardContainer<Content: View>: View {
     let tint: Color
     @ViewBuilder let content: () -> Content

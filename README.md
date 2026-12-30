@@ -13,7 +13,7 @@ Surge 6.11-modeled native SwiftUI + `NEPacketTunnelProvider` iOS client powered 
 - **Built-In On-Demand Tailscale Mesh (`ConcordTsnet.framework`)**:
   - Code-signed `ConcordTsnet.framework` (`ios/arm64`) loaded strictly on-demand via `CONCORD_TSNET_LIB` (0 MB memory when disabled; `GOGC=25` + `GOMEMLIMIT=14MiB` when active), with `tailscaleInbound` port forwarding.
 - **Always-On MCP Server (`/v1/mcp`)**:
-  - Runs inside `PacketTunnelProvider` on `:6171/v1/mcp` supporting MCP Streamable HTTP (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`) with 28 annotated Concord tools, `Bearer` / `X-Key` auth, and one-tap **Claude Code CLI**, **Codex TOML**, and **mcpServers JSON** exporters.
+  - Runs inside `PacketTunnelProvider` on `:6171/v1/mcp` supporting MCP Streamable HTTP (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`) with 29 annotated Concord tools, `Bearer` / `X-Key` auth, and one-tap **Claude Code CLI**, **Codex TOML**, and **mcpServers JSON** exporters.
 
 ## License
 

@@ -3,10 +3,11 @@ import Darwin
 import Foundation
 import NetworkExtension
 import Security
+import SwiftUI
 import UIKit
 
-/// Matches Surge 6.11's 5-tab `SGUTabBarController`:
-/// 首页 (StartV6) · 配置 (Configure) · 策略 (Policy) · 工具 (Utilities) · 更多 (More)
+/// 5-tab navigation architecture:
+/// 首页 · 配置 · 策略 · 工具 · 更多
 enum ConcordTab: Int, Hashable {
     case home = 0
     case configure = 1
@@ -29,6 +30,7 @@ enum UtilitiesRoute: Hashable {
 enum ConfigureRoute: Hashable {
     case profiles
     case modules
+    case moduleDetail(UUID)
     case mitm
     case tailscale
     case mcp
@@ -41,11 +43,11 @@ enum MoreRoute: Hashable {
     case profiles
     case warnings
     case modules
+    case moduleDetail(UUID)
     case mitm
     case tailscale
     case mcp
     case networkStack
-    case customizeHome
 }
 
 @MainActor
@@ -63,7 +65,6 @@ final class ConcordStore: ObservableObject {
     @Published var isBusy: Bool = false
     @Published var bannerMessage: String?
     @Published var errorMessage: String?
-    @Published var isRequestsFrozen: Bool = false
 
     @Published var profiles: [ConcordProfileItem] = []
     @Published var activeProfileId: UUID?
@@ -72,8 +73,18 @@ final class ConcordStore: ObservableObject {
     @Published var homeSettings = HomeAppearanceSettings()
 
     @Published var mitmSettings = ManagedMitmSettings()
-    @Published var modules: [InstalledSurgeModule] = []
-    @Published var caCertificate: ConcordMitmCertificateInfo?
+    @Published var modules: [InstalledSurgeModule] = [] {
+        didSet {
+            rebuildActiveModulePanelsCache()
+        }
+    }
+    @Published private(set) var activeModulePanels: [SurgeModulePanelDef] = []
+    @Published var caCertificate: ConcordMitmCertificateInfo? {
+        didSet {
+            refreshSystemCATrustState()
+        }
+    }
+    @Published private(set) var isCaTrustedBySystem: Bool = false
     @Published var moduleStatuses: [String: ConcordMitmModuleStatus] = [:]
     @Published var mitmCaptureAnswer: ConcordMitmQueryAnswer?
     @Published var panelStates: [String: SurgePanelRuntimeState] = [:]
@@ -112,11 +123,21 @@ final class ConcordStore: ObservableObject {
     private var tunnelManager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
     private var pollingTask: Task<Void, Never>?
+    private var bannerDismissTask: Task<Void, Never>?
+    private var debouncedSaveTask: Task<Void, Never>?
+    private var isAppInForeground: Bool = true
 
     private var storageDirURL: URL {
-        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let fm = FileManager.default
+        let dir = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("ConcordState", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            var resourceValues = URLResourceValues()
+            resourceValues.isExcludedFromBackup = true
+            var mutableDir = dir
+            try? mutableDir.setResourceValues(resourceValues)
+        }
         return dir
     }
 
@@ -154,6 +175,14 @@ final class ConcordStore: ObservableObject {
         }
     }
 
+    var effectiveMTU: Int {
+        runtimeSnapshot?.activeMTU ?? networkOptions.mtu
+    }
+
+    var effectiveCongestionController: String {
+        runtimeSnapshot?.activeCongestionController ?? networkOptions.congestionController
+    }
+
     var primaryVisibleGroup: ConcordGroupInfo? {
         guard let pg = proxyGroups else { return nil }
         let byName = Dictionary(uniqueKeysWithValues: pg.groups.map { ($0.name, $0) })
@@ -167,6 +196,7 @@ final class ConcordStore: ObservableObject {
 
     init() {
         loadPersistedState()
+        rebuildActiveModulePanelsCache()
         statusObserver = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange,
             object: nil,
@@ -191,6 +221,41 @@ final class ConcordStore: ObservableObject {
             NotificationCenter.default.removeObserver(statusObserver)
         }
         pollingTask?.cancel()
+        bannerDismissTask?.cancel()
+        debouncedSaveTask?.cancel()
+    }
+
+    // MARK: - App Scene Lifecycle (`scenePhase`)
+
+    func handleScenePhaseChange(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            isAppInForeground = true
+            refreshSystemCATrustState()
+            Task {
+                await reloadTunnelManager()
+                if isConnected {
+                    startPollingLoop()
+                    await pollRuntimeSnapshot()
+                    if tailscaleSettings.enabled {
+                        await refreshTailscaleStatus()
+                    }
+                }
+            }
+        case .background:
+            isAppInForeground = false
+            if debouncedSaveTask != nil {
+                debouncedSaveTask?.cancel()
+                debouncedSaveTask = nil
+                saveState()
+            }
+            pollingTask?.cancel()
+            pollingTask = nil
+        case .inactive:
+            break
+        @unknown default:
+            break
+        }
     }
 
     // MARK: - Cross-Tab Deep Navigation
@@ -208,6 +273,34 @@ final class ConcordStore: ObservableObject {
     func navigateToMore(_ route: MoreRoute) {
         selectedTab = .more
         moreNavigationPath = [route]
+    }
+
+    func pushModuleDetail(_ moduleId: UUID) {
+        switch selectedTab {
+        case .more:
+            moreNavigationPath.append(.moduleDetail(moduleId))
+        default:
+            if selectedTab != .configure {
+                selectedTab = .configure
+                configureNavigationPath = [.modules, .moduleDetail(moduleId)]
+            } else {
+                configureNavigationPath.append(.moduleDetail(moduleId))
+            }
+        }
+    }
+
+    func navigateToMcpInCurrentContext() {
+        switch selectedTab {
+        case .more:
+            moreNavigationPath.append(.mcp)
+        default:
+            if selectedTab != .configure {
+                selectedTab = .configure
+                configureNavigationPath = [.mcp]
+            } else {
+                configureNavigationPath.append(.mcp)
+            }
+        }
     }
 
     // MARK: - Persistence
@@ -229,30 +322,53 @@ final class ConcordStore: ObservableObject {
     }
 
     private func loadPersistedState() {
-        if let data = try? Data(contentsOf: stateFileURL),
-           let decoded = try? JSONDecoder().decode(PersistedBundle.self, from: data) {
-            profiles = decoded.profiles.isEmpty ? [.builtInDefault] : decoded.profiles
-            activeProfileId = decoded.activeProfileId ?? profiles.first?.id
-            proxySelections = decoded.proxySelections
-            networkOptions = decoded.networkOptions
-            mitmSettings = decoded.mitmSettings
-            modules = decoded.modules
-            if let ts = decoded.tailscaleSettings {
-                tailscaleSettings = ts
+        let fm = FileManager.default
+        if fm.fileExists(atPath: stateFileURL.path),
+           let data = try? Data(contentsOf: stateFileURL) {
+            if let decoded = try? JSONDecoder().decode(PersistedBundle.self, from: data) {
+                profiles = decoded.profiles.isEmpty ? [.builtInDefault] : decoded.profiles
+                activeProfileId = decoded.activeProfileId ?? profiles.first?.id
+                networkOptions = decoded.networkOptions
+                mitmSettings = decoded.mitmSettings
+                modules = decoded.modules
+                if let ts = decoded.tailscaleSettings {
+                    tailscaleSettings = ts
+                }
+                if let mcp = decoded.mcpSettings {
+                    mcpSettings = mcp
+                }
+                if let hs = decoded.homeSettings {
+                    homeSettings = hs
+                }
+                // Migrate or load per-profile policy selections
+                if let activeIdx = profiles.firstIndex(where: { $0.id == activeProfileId }) {
+                    if let perProfile = profiles[activeIdx].selections {
+                        proxySelections = perProfile
+                    } else if !decoded.proxySelections.isEmpty {
+                        proxySelections = decoded.proxySelections
+                        profiles[activeIdx].selections = decoded.proxySelections
+                    }
+                } else {
+                    proxySelections = decoded.proxySelections
+                }
+                return
+            } else {
+                // Back up corrupted state file before initializing defaults so user data is never silently destroyed!
+                let ts = Int(Date().timeIntervalSince1970)
+                let backupURL = storageDirURL.appendingPathComponent("state.backup.\(ts).json")
+                try? fm.copyItem(at: stateFileURL, to: backupURL)
             }
-            if let mcp = decoded.mcpSettings {
-                mcpSettings = mcp
-            }
-            if let hs = decoded.homeSettings {
-                homeSettings = hs
-            }
-        } else {
-            profiles = [.builtInDefault]
-            activeProfileId = profiles.first?.id
         }
+        profiles = [.builtInDefault]
+        activeProfileId = profiles.first?.id
     }
 
     func saveState() {
+        debouncedSaveTask?.cancel()
+        debouncedSaveTask = nil
+        if let activeIdx = profiles.firstIndex(where: { $0.id == activeProfile.id }) {
+            profiles[activeIdx].selections = proxySelections
+        }
         let bundle = PersistedBundle(
             profiles: profiles,
             activeProfileId: activeProfileId,
@@ -265,8 +381,23 @@ final class ConcordStore: ObservableObject {
             homeSettings: homeSettings
         )
         if let data = try? JSONEncoder().encode(bundle) {
-            try? data.write(to: stateFileURL, options: .atomic)
+            try? data.write(to: stateFileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
+    }
+
+    func scheduleSaveState() {
+        debouncedSaveTask?.cancel()
+        debouncedSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.saveState()
+        }
+    }
+
+    private func rebuildActiveModulePanelsCache() {
+        activeModulePanels = modules
+            .filter(\.enabled)
+            .flatMap { ModuleResourceSupport.parsePanelsAndTaskScripts(for: $0).panels }
     }
 
     func toggleDashboardCard(_ kind: DashboardCardKind, visible: Bool) {
@@ -286,6 +417,23 @@ final class ConcordStore: ObservableObject {
 
     // MARK: - Local Inspector Core & MITM CA Lifecycle
 
+    func refreshSystemCATrustState() {
+        guard let cert = caCertificate,
+              let der = LocalCertServer.pemToDER(cert.pem),
+              let secCert = SecCertificateCreateWithData(nil, der as CFData) else {
+            isCaTrustedBySystem = false
+            return
+        }
+        let policy = SecPolicyCreateBasicX509()
+        var trust: SecTrust?
+        guard SecTrustCreateWithCertificates(secCert, policy, &trust) == errSecSuccess,
+              let trust else {
+            isCaTrustedBySystem = false
+            return
+        }
+        isCaTrustedBySystem = SecTrustEvaluateWithError(trust, nil)
+    }
+
     func bootstrapLocalCoreAndCA() async {
         do {
             _ = SharedKeychain.restoreMitmCAFromKeychain(toHome: localCoreHomeURL)
@@ -302,15 +450,44 @@ final class ConcordStore: ObservableObject {
             } else {
                 await generateOrRotateMitmCA(silent: true)
             }
-            ModuleResourceSupport.seedInspectorManagedResources(modules: modules, homeURL: localCoreHomeURL)
+            seedAllInspectorResources()
             await autoHealMissingModuleScripts()
         } catch {
             // Non-fatal on launch.
         }
     }
 
+    private func seedAllInspectorResources() {
+        ModuleResourceSupport.seedInspectorManagedResources(modules: modules, homeURL: localCoreHomeURL)
+        let attached = ProfileComposer.collectAttachedScripts(from: modules, onlyEnabled: false)
+        _ = ModuleResourceSupport.writeTunnelAttachedScripts(
+            attached.scripts,
+            nonJSScriptNames: Set(attached.nonJSNames),
+            toHome: localCoreHomeURL,
+            path: nil
+        )
+    }
+
     func generateOrRotateMitmCA(silent: Bool = false) async {
         do {
+            if isConnected {
+                // Generate directly inside the running PacketTunnel so its in-memory CA & Keychain stay 100% unified!
+                let generated: ConcordMitmCertificateResponse = try await callTunnelDecoded(
+                    method: "mitm.generateCertificate"
+                )
+                if let cert = generated.certificate {
+                    _ = SharedKeychain.restoreMitmCAFromKeychain(toHome: localCoreHomeURL)
+                    caCertificate = cert
+                    mitmSettings.caFingerprint = cert.fingerprint
+                    saveState()
+                    await hotReloadTunnelIfConnected()
+                    if !silent {
+                        showBanner("已生成新的 MitM CA 根证书，请重新安装并信任描述文件")
+                    }
+                    return
+                }
+            }
+
             try await ConcordCoreSession.shared.ensureInitialized(homeURL: localCoreHomeURL, workerThreads: 1)
             let generated: ConcordMitmCertificateResponse = try await ConcordCoreSession.shared.call(
                 method: "mitm.generateCertificate"
@@ -320,10 +497,6 @@ final class ConcordStore: ObservableObject {
                 mitmSettings.caFingerprint = cert.fingerprint
                 _ = SharedKeychain.exportMitmCAToKeychain(fromHome: localCoreHomeURL)
                 saveState()
-                if isConnected {
-                    _ = try? await sendExtensionRequest(.reloadMitmCA)
-                    await hotReloadTunnelIfConnected()
-                }
                 if !silent {
                     showBanner("已生成新的 MitM CA 根证书，请重新安装并信任描述文件")
                 }
@@ -371,6 +544,7 @@ final class ConcordStore: ObservableObject {
     }
 
     func toggleTunnel() async {
+        if isBusy { return }
         if isConnected || isTransitioning {
             stopTunnel()
         } else {
@@ -379,15 +553,24 @@ final class ConcordStore: ObservableObject {
     }
 
     func startTunnel() async {
+        guard !isBusy && !isTransitioning && !isConnected else { return }
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
 
         do {
+            saveState()
             SharedKeychain.clearLastTunnelError()
             let launchConfig = makeLaunchConfiguration()
             let encodedPayload = try TunnelIPC.encodeLaunchConfig(launchConfig)
-            _ = SharedKeychain.saveLaunchConfigData(encodedPayload)
+            let savedToKeychain = SharedKeychain.saveLaunchConfigData(encodedPayload)
+            if encodedPayload.count > 48_000 && !savedToKeychain {
+                throw NSError(
+                    domain: "ConcordTunnel",
+                    code: 1003,
+                    userInfo: [NSLocalizedDescriptionKey: "配置体积较大且写入共享钥匙串失败，请解锁设备后重试"]
+                )
+            }
 
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
             let manager = managers.first { mgr in
@@ -433,12 +616,28 @@ final class ConcordStore: ObservableObject {
         tunnelManager?.connection.stopVPNTunnel()
     }
 
-    func hotReloadTunnelIfConnected() async {
+    func restartTunnel() async {
+        guard isConnected || isTransitioning else {
+            await startTunnel()
+            return
+        }
+        stopTunnel()
+        for _ in 0..<25 {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            if vpnStatus == .disconnected || vpnStatus == .invalid {
+                break
+            }
+        }
+        await startTunnel()
+    }
+
+    @discardableResult
+    private func persistLaunchConfigurationToKeychainAndPreferences() async -> (TunnelIPC.LaunchConfiguration, Bool) {
         saveState()
         let launchConfig = makeLaunchConfiguration()
-
+        var savedKeychain = false
         if let encoded = try? TunnelIPC.encodeLaunchConfig(launchConfig) {
-            _ = SharedKeychain.saveLaunchConfigData(encoded)
+            savedKeychain = SharedKeychain.saveLaunchConfigData(encoded)
             if let manager = tunnelManager,
                let proto = manager.protocolConfiguration as? NETunnelProviderProtocol {
                 proto.serverAddress = "Concord (\(launchConfig.profileName))"
@@ -454,10 +653,19 @@ final class ConcordStore: ObservableObject {
                 try? await manager.saveToPreferences()
             }
         }
+        return (launchConfig, savedKeychain)
+    }
 
+    func hotReloadTunnelIfConnected() async {
+        let (launchConfig, savedKeychain) = await persistLaunchConfigurationToKeychainAndPreferences()
         guard isConnected else { return }
         do {
-            _ = try await sendExtensionRequest(.reloadConfig(launchConfig))
+            // Prefer zero-spike `.reloadConfigFromKeychain` so multi-MB YAML/scripts aren't duplicated across XPC JSON!
+            if savedKeychain {
+                _ = try await sendExtensionRequest(.reloadConfigFromKeychain)
+            } else {
+                _ = try await sendExtensionRequest(.reloadConfig(launchConfig))
+            }
             await refreshTunnelDataAfterApply()
         } catch {
             errorMessage = "热重载配置失败：\(error.localizedDescription)"
@@ -479,7 +687,7 @@ final class ConcordStore: ObservableObject {
             tailscale: tailscaleSettings,
             mcp: mcpSettings
         )
-        let attached = ProfileComposer.collectAttachedScripts(from: modules)
+        let attached = ProfileComposer.collectAttachedScripts(from: modules, onlyEnabled: true)
         return TunnelIPC.LaunchConfiguration(
             profileName: activeProfile.name,
             composedYAML: composed,
@@ -490,7 +698,8 @@ final class ConcordStore: ObservableObject {
             tailscaleEnabled: tailscaleSettings.overrideProfileMesh && tailscaleSettings.enabled,
             tailscaleInboundTCPPorts: inboundPorts,
             mcpSettings: mcpSettings,
-            attachedScripts: attached.isEmpty ? nil : attached
+            attachedScripts: attached.scripts.isEmpty ? nil : attached.scripts,
+            nonJSScriptNames: attached.nonJSNames.isEmpty ? nil : attached.nonJSNames
         )
     }
 
@@ -499,7 +708,9 @@ final class ConcordStore: ObservableObject {
         vpnStatus = newStatus
 
         if newStatus == .connected {
-            startPollingLoop()
+            if isAppInForeground {
+                startPollingLoop()
+            }
             if oldStatus != .connected {
                 Task {
                     await refreshTunnelDataAfterApply()
@@ -508,14 +719,7 @@ final class ConcordStore: ObservableObject {
         } else if newStatus == .disconnected || newStatus == .invalid {
             pollingTask?.cancel()
             pollingTask = nil
-            runtimeSnapshot = nil
-            tailscaleStatus = nil
-            isRequestingTailscaleLogin = false
-            coreStatsBreakdown = nil
-            downRateHistory = Array(repeating: 0, count: 48)
-            upRateHistory = Array(repeating: 0, count: 48)
-            peakDownRate = 0
-            peakUpRate = 0
+            clearTransientRuntimeState()
 
             if let startupErr = SharedKeychain.consumeLastTunnelError() {
                 errorMessage = "隧道启动异常：\(startupErr)"
@@ -531,12 +735,33 @@ final class ConcordStore: ObservableObject {
         }
     }
 
+    private func clearTransientRuntimeState() {
+        runtimeSnapshot = nil
+        tailscaleStatus = nil
+        peerPingResults = [:]
+        isRequestingTailscaleLogin = false
+        coreStatsBreakdown = nil
+        proxyGroups = nil
+        nodeDelays = [:]
+        providers = []
+        outboundIpProbe = nil
+        effectiveRules = []
+        moduleStatuses = [:]
+        mitmCaptureAnswer = nil
+        diagnosticSteps = []
+        downRateHistory = Array(repeating: 0, count: 48)
+        upRateHistory = Array(repeating: 0, count: 48)
+        peakDownRate = 0
+        peakUpRate = 0
+    }
+
     private func startPollingLoop() {
         pollingTask?.cancel()
+        guard isAppInForeground else { return }
         pollingTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                if self.isConnected && !self.isRequestsFrozen {
+                if self.isConnected && self.isAppInForeground {
                     await self.pollRuntimeSnapshot()
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -557,6 +782,160 @@ final class ConcordStore: ObservableObject {
         }
     }
 
+    // MARK: - Offline Policy Preview (when VPN is disconnected)
+
+    /// Parses `proxy-groups` and `proxies` directly from `activeProfile.yamlText` when disconnected,
+    /// allowing users to preview subscription nodes and pre-select policies before starting the VPN!
+    var offlinePreviewGroups: ConcordProxyGroups? {
+        let normalized = ProfileComposer.normalizeRawText(activeProfile.yamlText)
+        let lines = normalized.components(separatedBy: "\n")
+
+        // Support inline JSON `proxies: [...]` (produced by Base64 subscription converter) as well as standard YAML blocks
+        var groupInfos: [ConcordGroupInfo] = []
+        var orderNames: [String] = []
+        var nodeInfos: [ConcordNodeInfo] = []
+
+        var section = ""
+        var curGroupName: String?
+        var curGroupType = "select"
+        var curGroupMembers: [String] = []
+        var inGroupProxiesList = false
+
+        func flushCurrentGroup() {
+            guard let name = curGroupName, !name.isEmpty else { return }
+            let selected = proxySelections[name].flatMap { curGroupMembers.contains($0) ? $0 : nil }
+                ?? curGroupMembers.first
+            groupInfos.append(
+                ConcordGroupInfo(
+                    name: name,
+                    type: curGroupType,
+                    now: selected,
+                    all: curGroupMembers,
+                    testUrl: networkOptions.delayTestURL,
+                    fixed: nil,
+                    hidden: false,
+                    icon: ""
+                )
+            )
+            orderNames.append(name)
+            curGroupName = nil
+            curGroupType = "select"
+            curGroupMembers = []
+            inGroupProxiesList = false
+        }
+
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            let isIndented = rawLine.first == " " || rawLine.first == "\t"
+
+            if !isIndented {
+                flushCurrentGroup()
+                if trimmed.hasPrefix("proxy-groups:") {
+                    section = "proxy-groups"
+                } else if trimmed.hasPrefix("proxies:") {
+                    section = "proxies"
+                    let rhs = String(trimmed.dropFirst("proxies:".count)).trimmingCharacters(in: .whitespaces)
+                    if rhs.hasPrefix("["),
+                       let data = rhs.data(using: .utf8),
+                       let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                        for item in arr {
+                            if let n = item["name"] as? String {
+                                let t = (item["type"] as? String) ?? "proxy"
+                                nodeInfos.append(ConcordNodeInfo(name: n, type: t, provider: nil))
+                            }
+                        }
+                        section = ""
+                    }
+                } else {
+                    section = ""
+                }
+                continue
+            }
+
+            if section == "proxies" {
+                if trimmed.hasPrefix("- ") || trimmed.hasPrefix("-{") {
+                    if let nameVal = Self.extractSimpleYAMLField("name", in: trimmed) {
+                        let typeVal = Self.extractSimpleYAMLField("type", in: trimmed) ?? "proxy"
+                        nodeInfos.append(ConcordNodeInfo(name: nameVal, type: typeVal, provider: nil))
+                    }
+                }
+            } else if section == "proxy-groups" {
+                let indentCount = rawLine.prefix(while: { $0 == " " || $0 == "\t" }).count
+                if trimmed.hasPrefix("- ") && indentCount <= 4 {
+                    flushCurrentGroup()
+                    let afterDash = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                    if let inlineName = Self.extractSimpleYAMLField("name", in: afterDash) {
+                        curGroupName = inlineName
+                    }
+                    if let inlineType = Self.extractSimpleYAMLField("type", in: afterDash) {
+                        curGroupType = inlineType
+                    }
+                    if let inlineMembers = Self.extractInlineYAMLArray("proxies", in: afterDash) {
+                        curGroupMembers = inlineMembers
+                    }
+                } else if curGroupName != nil || trimmed.hasPrefix("name:") {
+                    if trimmed.hasPrefix("name:"), let n = Self.extractSimpleYAMLField("name", in: trimmed) {
+                        curGroupName = n
+                        inGroupProxiesList = false
+                    } else if trimmed.hasPrefix("type:"), let t = Self.extractSimpleYAMLField("type", in: trimmed) {
+                        curGroupType = t
+                        inGroupProxiesList = false
+                    } else if trimmed.hasPrefix("proxies:") {
+                        if let inlineArr = Self.extractInlineYAMLArray("proxies", in: trimmed) {
+                            curGroupMembers = inlineArr
+                            inGroupProxiesList = false
+                        } else {
+                            inGroupProxiesList = true
+                        }
+                    } else if inGroupProxiesList && trimmed.hasPrefix("-") {
+                        let item = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+                        let unquoted = Self.unquoteYAMLScalar(item)
+                        if !unquoted.isEmpty {
+                            curGroupMembers.append(unquoted)
+                        }
+                    } else if trimmed.contains(":") && !trimmed.hasPrefix("-") {
+                        inGroupProxiesList = false
+                    }
+                }
+            }
+        }
+        flushCurrentGroup()
+
+        guard !groupInfos.isEmpty else { return nil }
+        return ConcordProxyGroups(order: orderNames, groups: groupInfos, nodes: nodeInfos)
+    }
+
+    private static func unquoteYAMLScalar(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespaces)
+        if (s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'")), s.count >= 2 {
+            s = String(s.dropFirst().dropLast())
+        }
+        return s
+    }
+
+    private static func extractSimpleYAMLField(_ field: String, in text: String) -> String? {
+        let pattern = "(?:^|[,{\\s])" + NSRegularExpression.escapedPattern(for: field) + "\\s*:\\s*(\"[^\"]*\"|'[^']*'|[^,}\\n#]+)"
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+              match.numberOfRanges >= 2,
+              let r = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return unquoteYAMLScalar(String(text[r]))
+    }
+
+    private static func extractInlineYAMLArray(_ field: String, in text: String) -> [String]? {
+        guard let keyRange = text.range(of: "\(field):") else { return nil }
+        let after = text[keyRange.upperBound...].trimmingCharacters(in: .whitespaces)
+        guard after.hasPrefix("["), let closeIdx = after.firstIndex(of: "]") else { return nil }
+        let inner = after[after.index(after: after.startIndex)..<closeIdx]
+        return inner
+            .split(separator: ",")
+            .map { unquoteYAMLScalar(String($0)) }
+            .filter { !$0.isEmpty }
+    }
+
     // MARK: - Tailscale Mesh Operations
 
     func refreshTailscaleStatus() async {
@@ -572,18 +951,28 @@ final class ConcordStore: ObservableObject {
         }
     }
 
+    private static func validWebAuthURL(from raw: String?) -> URL? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            return nil
+        }
+        return url
+    }
+
     func startTailscaleInteractiveLogin(forceNewLink: Bool = false) async {
         guard isConnected else {
             errorMessage = "请先启动 Concord 隧道后再执行 Tailscale 交互式登录"
             return
         }
 
-        // 1. Check if tsnet already fetched an interactive login URL without restarting the backend.
         await refreshTailscaleStatus()
+        let previousURLString = tailscaleStatus?.login.url ?? runtimeSnapshot?.tailscaleBrief?.loginURL
+
         if !forceNewLink {
-            if let readyStr = tailscaleStatus?.login.url ?? runtimeSnapshot?.tailscaleBrief?.loginURL,
-               !readyStr.isEmpty,
-               let readyURL = URL(string: readyStr) {
+            if let readyURL = Self.validWebAuthURL(from: previousURLString) {
                 await UIApplication.shared.open(readyURL)
                 return
             }
@@ -598,21 +987,18 @@ final class ConcordStore: ObservableObject {
         defer { isRequestingTailscaleLogin = false }
 
         do {
-            // Only invoke `mesh.login` when explicitly requesting a fresh link or when tsnet is not already fetching one.
             let currentLoginPhase = tailscaleStatus?.login.state ?? "idle"
             if forceNewLink || currentLoginPhase != "fetching" {
                 do {
                     _ = try await callTunnelRPC(method: "mesh.login", params: ["network": "tailscale"])
                 } catch {
-                    // If tsnet transitioned to ready or running in the meantime, continue polling status.
                     await refreshTailscaleStatus()
-                    if let readyStr = tailscaleStatus?.login.url,
-                       !readyStr.isEmpty,
-                       let readyURL = URL(string: readyStr) {
+                    if !forceNewLink,
+                       let readyURL = Self.validWebAuthURL(from: tailscaleStatus?.login.url) {
                         await UIApplication.shared.open(readyURL)
                         return
                     }
-                    if tailscaleStatus?.state == "running" {
+                    if tailscaleStatus?.state == "running", tailscaleStatus?.own != nil {
                         showBanner("Tailscale 已登录并在线")
                         return
                     }
@@ -620,26 +1006,32 @@ final class ConcordStore: ObservableObject {
                 }
             }
 
-            // Wait up to 25 seconds (50 x 0.5s) for controlplane handshake over cellular / proxy.
+            // Poll up to 25 seconds (50 x 0.5s) for controlplane handshake.
+            // When `forceNewLink` is true, ignore any cached `runtimeSnapshot` URL or identical `previousURLString`!
             for _ in 0..<50 {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard isConnected else { return }
                 await refreshTailscaleStatus()
-                if let urlStr = tailscaleStatus?.login.url ?? runtimeSnapshot?.tailscaleBrief?.loginURL,
-                   !urlStr.isEmpty,
-                   let url = URL(string: urlStr) {
+
+                if tailscaleStatus?.login.state != "fetching",
+                   let freshStr = tailscaleStatus?.login.url,
+                   !freshStr.isEmpty,
+                   (!forceNewLink || freshStr != previousURLString),
+                   let url = Self.validWebAuthURL(from: freshStr) {
                     await UIApplication.shared.open(url)
                     return
                 }
+
                 if tailscaleStatus?.state == "running", tailscaleStatus?.own != nil {
                     showBanner("Tailscale 已登录并在线")
                     return
                 }
+
                 if tailscaleStatus?.login.state == "failed",
                    let err = tailscaleStatus?.login.error,
                    !err.isEmpty {
                     let proxyHint = tailscaleSettings.dialerProxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        ? "\n\n提示：当前「前置拨号代理」为空（直连），若国内蜂窝网络直连 Tailscale 控制端受阻，建议将「前置拨号代理」设为 Proxy 后重试。"
+                        ? "\n\n提示：当前「前置拨号代理」为空（直连），若蜂窝网络直连控制端受阻，建议将「前置拨号代理」设为代理策略组后重试。"
                         : ""
                     errorMessage = "获取 Tailscale 授权链接失败：\(err)\(proxyHint)"
                     return
@@ -649,7 +1041,7 @@ final class ConcordStore: ObservableObject {
             if let err = tailscaleStatus?.login.error, !err.isEmpty {
                 errorMessage = "获取 Tailscale 授权链接失败：\(err)"
             } else if tailscaleSettings.dialerProxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                errorMessage = "连接 Tailscale 控制端超时（当前为直连模式）。建议在上方「前置拨号代理」中选择 Proxy 走代理连接控制端后再点授权。"
+                errorMessage = "连接 Tailscale 控制端超时（当前为直连模式）。建议在上方「前置拨号代理」中选择代理策略组后再点授权。"
             } else {
                 errorMessage = "连接 Tailscale 控制端超时，请检查当前代理节点连通性后重试。"
             }
@@ -673,7 +1065,13 @@ final class ConcordStore: ObservableObject {
         guard isConnected else { return }
         do {
             _ = try await callTunnelRPC(method: "mesh.logout", params: ["network": "tailscale"])
+            peerPingResults = [:]
+            if !tailscaleSettings.authKey.isEmpty {
+                tailscaleSettings.authKey = ""
+                saveState()
+            }
             await refreshTailscaleStatus()
+            await pollRuntimeSnapshot()
             showBanner("已登出当前 Tailscale 节点")
         } catch {
             errorMessage = "Tailscale 登出失败：\(error.localizedDescription)"
@@ -694,27 +1092,33 @@ final class ConcordStore: ObservableObject {
             peerPingResults[address] = res
             showBanner("Ping \(address): \(res.latencyMsString) (\(res.path.uppercased()))")
         } catch {
+            peerPingResults.removeValue(forKey: address)
             errorMessage = "Tailscale Ping 失败：\(error.localizedDescription)"
         }
     }
 
-    // MARK: - Surge 6.11 AI Integration & MCP Exporters
+    // MARK: - AI Integration & MCP Exporters
 
-    func generateRandomMcpApiKey() {
+    @discardableResult
+    func generateRandomMcpApiKey(autoReload: Bool = true) -> String {
         var bytes = [UInt8](repeating: 0, count: 24)
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         let token = Data(bytes).base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
-        mcpSettings.apiKey = "ck_\(token.prefix(28))"
-        Task { await hotReloadTunnelIfConnected() }
+        let newKey = "ck_\(token.prefix(28))"
+        mcpSettings.apiKey = newKey
+        if autoReload {
+            Task { await hotReloadTunnelIfConnected() }
+        }
+        return newKey
     }
 
     var preferredMcpReachableHost: String {
-        if mcpSettings.allowPeerAccess {
-            if mcpSettings.exposeToTailnet,
-               let tsIP = runtimeSnapshot?.tailscaleBrief?.ipv4 ?? tailscaleStatus?.own?.primaryIPv4,
+        if mcpSettings.allowPeerAccess && !mcpSettings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if tailscaleSettings.overrideProfileMesh && tailscaleSettings.enabled && mcpSettings.exposeToTailnet,
+               let tsIP = tailscaleStatus?.own?.primaryIPv4 ?? runtimeSnapshot?.tailscaleBrief?.ipv4 ?? tailscaleStatus?.own?.primaryAddress,
                !tsIP.isEmpty {
                 return tsIP
             }
@@ -726,27 +1130,34 @@ final class ConcordStore: ObservableObject {
     }
 
     var mcpEndpointURLString: String {
-        "http://\(preferredMcpReachableHost):\(mcpSettings.port)/v1/mcp"
+        let host = preferredMcpReachableHost
+        let formattedHost = (host.contains(":") && !host.hasPrefix("[")) ? "[\(host)]" : host
+        return "http://\(formattedHost):\(mcpSettings.port)/v1/mcp"
     }
 
-    /// Matches Surge 6.11's "Claude Code Command" one-click exporter.
+    private static func shellSingleQuote(_ s: String) -> String {
+        let sanitized = s.replacingOccurrences(of: "\0", with: "")
+        return "'" + sanitized.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
     func buildClaudeCodeMcpCommand() -> String {
         let trimmedKey = mcpSettings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeURL = Self.shellSingleQuote(mcpEndpointURLString)
         if trimmedKey.isEmpty {
-            return "claude mcp add --transport http concord \(mcpEndpointURLString)"
+            return "claude mcp add --transport http concord \(safeURL)"
         }
-        return "claude mcp add --transport http concord \(mcpEndpointURLString) --header \"Authorization: Bearer \(trimmedKey)\""
+        let headerArg = Self.shellSingleQuote("Authorization: Bearer \(trimmedKey)")
+        return "claude mcp add --transport http concord \(safeURL) --header \(headerArg)"
     }
 
-    /// Matches Surge 6.11's "Codex Configuration" TOML one-click exporter.
     func buildCodexMcpToml() -> String {
         let trimmedKey = mcpSettings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         var lines = [
             "[mcp_servers.concord]",
-            "url = \"\(mcpEndpointURLString)\""
+            "url = \(ProfileComposer.jsonQuoted(mcpEndpointURLString))"
         ]
         if !trimmedKey.isEmpty {
-            lines.append("http_headers = { \"Authorization\" = \"Bearer \(trimmedKey)\" }")
+            lines.append("http_headers = { \"Authorization\" = \(ProfileComposer.jsonQuoted("Bearer \(trimmedKey)")) }")
         }
         return lines.joined(separator: "\n")
     }
@@ -783,9 +1194,11 @@ final class ConcordStore: ObservableObject {
         var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
         while let current = ptr {
             let interface = current.pointee
-            if let addr = interface.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+            let flags = Int32(interface.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0
+            if isUp, let addr = interface.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
                 let name = String(cString: interface.ifa_name)
-                if name == "en0" || name == "en1" {
+                if name == "en0" {
                     var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                     if getnameinfo(
                         addr,
@@ -796,7 +1209,10 @@ final class ConcordStore: ObservableObject {
                         0,
                         NI_NUMERICHOST
                     ) == 0 {
-                        return String(cString: hostname)
+                        let ip = String(cString: hostname)
+                        if !ip.hasPrefix("169.254.") {
+                            return ip
+                        }
                     }
                 }
             }
@@ -805,7 +1221,7 @@ final class ConcordStore: ObservableObject {
         return nil
     }
 
-    // MARK: - Surge 6 Utilities: DNS Query, Rules, Core Stats, Outbound IP & Diagnostics
+    // MARK: - Utilities: DNS Query, Rules, Core Stats, Outbound IP & Diagnostics
 
     func flushDNSCache() async {
         guard isConnected else { return }
@@ -819,7 +1235,12 @@ final class ConcordStore: ObservableObject {
     }
 
     func queryDNS(domain: String, qtype: String) async throws -> ConcordDnsQueryResult {
-        let clean = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        var clean = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.contains("://"), let u = URL(string: clean), let host = u.host {
+            clean = host
+        } else if let slash = clean.firstIndex(of: "/") {
+            clean = String(clean[..<slash])
+        }
         return try await callTunnelDecoded(
             method: "dns.query",
             params: [
@@ -857,11 +1278,26 @@ final class ConcordStore: ObservableObject {
         showBanner("已执行无损内存页回收")
     }
 
-    func probeOutboundIP(proxyName: String? = nil) async {
+    private var activePrimaryDiagnosticTarget: String {
+        switch networkOptions.routingMode.lowercased() {
+        case "direct":
+            return "DIRECT"
+        case "global":
+            if let globalGroup = proxyGroups?.groups.first(where: { $0.name.uppercased() == "GLOBAL" }) {
+                return globalGroup.now ?? globalGroup.name
+            }
+            return primaryVisibleGroup?.now ?? primaryVisibleGroup?.name ?? "DIRECT"
+        default:
+            return primaryVisibleGroup?.now ?? primaryVisibleGroup?.name ?? "DIRECT"
+        }
+    }
+
+    func probeOutboundIP(proxyName: String? = nil, updatePrimaryCard: Bool? = nil) async {
         guard isConnected else { return }
-        let targetProxy = (proxyName?.isEmpty == false ? proxyName! : nil)
-            ?? primaryVisibleGroup?.name
-            ?? "DIRECT"
+        let isExplicitAdHoc = (proxyName?.isEmpty == false)
+        let shouldUpdatePrimary = updatePrimaryCard ?? !isExplicitAdHoc
+        let targetProxy = (isExplicitAdHoc ? proxyName! : nil) ?? activePrimaryDiagnosticTarget
+
         do {
             let raw: ConcordOutboundIpRaw = try await callTunnelDecoded(
                 method: "probe.outboundIp",
@@ -876,14 +1312,31 @@ final class ConcordStore: ObservableObject {
                 ]
             )
             let summary = ConcordOutboundIpSummary.parse(from: raw)
-            outboundIpProbe = summary
+            if shouldUpdatePrimary {
+                outboundIpProbe = summary
+            }
             if let err = summary.error {
-                errorMessage = "探测出口 IP 失败：\(err)"
-            } else if proxyName != nil {
-                showBanner("\(targetProxy) 出口: \(summary.ip) (\(summary.delayMs) ms)")
+                if !shouldUpdatePrimary || updatePrimaryCard == nil {
+                    errorMessage = "探测出口 IP 失败：\(err)"
+                }
+            } else if isExplicitAdHoc && !shouldUpdatePrimary {
+                let loc = [summary.country, summary.org].compactMap { $0 }.joined(separator: " ")
+                showBanner("\(targetProxy) 出口: \(summary.ip)\(loc.isEmpty ? "" : " (\(loc))") · \(summary.delayMs) ms")
             }
         } catch {
-            errorMessage = "探测出口 IP 失败：\(error.localizedDescription)"
+            if shouldUpdatePrimary {
+                outboundIpProbe = ConcordOutboundIpSummary(
+                    ip: "探测失败",
+                    country: nil,
+                    org: nil,
+                    delayMs: 0,
+                    chains: [],
+                    error: error.localizedDescription
+                )
+            }
+            if !shouldUpdatePrimary || updatePrimaryCard == nil {
+                errorMessage = "探测出口 IP 失败：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -892,14 +1345,15 @@ final class ConcordStore: ObservableObject {
             errorMessage = "请先启动 Concord 隧道后再运行网络诊断"
             return
         }
+        guard !isRunningDiagnostics else { return }
         isRunningDiagnostics = true
         defer { isRunningDiagnostics = false }
 
         diagnosticSteps = [
             DiagnosticStepResult(id: "mem", title: "PacketTunnel 协议栈与内存预算", detail: "正在检查…", latencyText: nil, state: .running),
             DiagnosticStepResult(id: "dns", title: "Concord 内置加密 DNS 解析", detail: "正在查询 www.apple.com…", latencyText: nil, state: .running),
-            DiagnosticStepResult(id: "proxy", title: "主策略组出站连通性测速", detail: "正在测试…", latencyText: nil, state: .running),
-            DiagnosticStepResult(id: "ip", title: "代理公网出口 IP 与 ASN 探测", detail: "正在探测…", latencyText: nil, state: .running)
+            DiagnosticStepResult(id: "proxy", title: "当前生效策略出站连通性测速", detail: "正在测试…", latencyText: nil, state: .running),
+            DiagnosticStepResult(id: "ip", title: "出站公网出口 IP 与 ASN 探测", detail: "正在探测…", latencyText: nil, state: .running)
         ]
         if tailscaleSettings.enabled {
             diagnosticSteps.append(
@@ -913,7 +1367,7 @@ final class ConcordStore: ObservableObject {
             let state: DiagnosticStepResult.State = snap.memoryFootprintMB < 38 ? .ok : .warning
             updateDiagStep(
                 id: "mem",
-                detail: "物理内存 \(String(format: "%.2f", snap.memoryFootprintMB)) / 50.0 MB · 活跃连接 \(snap.openConnectionCount) · \(networkOptions.congestionController.uppercased())",
+                detail: "物理内存 \(String(format: "%.2f", snap.memoryFootprintMB)) / 50.0 MB · 活动连接 \(snap.openConnectionCount) · \(effectiveCongestionController.uppercased())",
                 latencyText: ByteFormatter.formatUptime(snap.uptimeSeconds),
                 state: state
             )
@@ -930,14 +1384,14 @@ final class ConcordStore: ObservableObject {
             if dnsRes.rcode == 0 && !dnsRes.answers.isEmpty {
                 updateDiagStep(id: "dns", detail: "解析成功：\(ips)", latencyText: "\(elapsedMs) ms", state: .ok)
             } else {
-                updateDiagStep(id: "dns", detail: "RCODE \(dnsRes.rcode)，无应答记录", latencyText: "\(elapsedMs) ms", state: .warning)
+                updateDiagStep(id: "dns", detail: "\(dnsRes.rcodeName)，无应答记录", latencyText: "\(elapsedMs) ms", state: .warning)
             }
         } catch {
             updateDiagStep(id: "dns", detail: error.localizedDescription, latencyText: nil, state: .failed)
         }
 
-        // Step 3: Active policy latency
-        let targetProxy = primaryVisibleGroup?.now ?? primaryVisibleGroup?.name ?? "DIRECT"
+        // Step 3: Active policy latency (respecting direct / global / rule mode!)
+        let targetProxy = activePrimaryDiagnosticTarget
         if let delayRes: ConcordDelayResult = try? await callTunnelDecoded(
             method: "delay.test",
             params: [
@@ -958,7 +1412,7 @@ final class ConcordStore: ObservableObject {
         }
 
         // Step 4: Outbound IP probe
-        await probeOutboundIP(proxyName: targetProxy)
+        await probeOutboundIP(proxyName: targetProxy, updatePrimaryCard: true)
         if let ip = outboundIpProbe, ip.error == nil {
             let meta = [ip.country, ip.org].compactMap { $0 }.joined(separator: " · ")
             updateDiagStep(
@@ -975,7 +1429,7 @@ final class ConcordStore: ObservableObject {
         if tailscaleSettings.enabled {
             await refreshTailscaleStatus()
             if let ts = tailscaleStatus {
-                let ipText = ts.own?.primaryIPv4 ?? "无 IPv4"
+                let ipText = ts.own?.primaryAddress ?? "无分配地址"
                 let peersOnline = ts.peers.filter(\.online).count
                 updateDiagStep(
                     id: "ts",
@@ -997,131 +1451,106 @@ final class ConcordStore: ObservableObject {
         }
     }
 
-    // MARK: - Surge 6 cURL & HAR 1.2 Exporters
+    // MARK: - Shell-Safe cURL & W3C HAR 1.2 Exporters
 
     static func buildCurlCommand(
         summary: ConcordMitmExchangeSummary,
         detail: ConcordMitmExchangeDetail?,
         requestBody: ConcordMitmBody?
     ) -> String {
-        func shellQuote(_ s: String) -> String {
-            "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        func sanitizeTerminalString(_ s: String) -> String {
+            var scalars = String.UnicodeScalarView()
+            for sc in s.unicodeScalars {
+                if sc.value == 0x1B || sc.value == 0x00 || (sc.value < 0x20 && sc != "\n" && sc != "\r" && sc != "\t") {
+                    continue
+                }
+                scalars.append(sc)
+            }
+            return String(scalars)
         }
 
-        var parts = ["curl"]
-        let method = (detail?.method ?? summary.method).uppercased()
-        if method != "GET" {
-            parts.append("-X \(method)")
+        func quote(_ s: String) -> String {
+            shellSingleQuote(sanitizeTerminalString(s))
         }
-        parts.append("--compressed")
+
+        let rawMethod = (detail?.method ?? summary.method).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let allowedMethodChars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
+        let safeMethod = rawMethod.unicodeScalars.allSatisfy({ allowedMethodChars.contains($0) && $0.isASCII }) && !rawMethod.isEmpty
+            ? rawMethod
+            : "GET"
+
+        let targetURL = detail?.url ?? summary.url
+        let urlHost = URL(string: targetURL)?.host?.lowercased()
+        let bodyData = requestBody?.decodedData
+        let hasBody = (bodyData?.isEmpty == false)
+
+        var parts = ["curl", "--globoff", "--compressed"]
+        if safeMethod == "HEAD" && !hasBody {
+            parts.append("--head")
+        } else if safeMethod != "GET" || hasBody {
+            parts.append("-X \(quote(safeMethod))")
+        }
 
         if let headers = detail?.requestHeader {
+            let skippedHeaders: Set<String> = ["content-length", "transfer-encoding", "connection", "accept-encoding"]
             for key in headers.keys.sorted() {
                 let lower = key.lowercased()
-                if lower == "content-length" || lower == "host" { continue }
+                if lower.hasPrefix(":") || skippedHeaders.contains(lower) { continue }
                 for val in headers[key] ?? [] {
-                    parts.append("-H \(shellQuote("\(key): \(val)"))")
+                    if lower == "host", let urlHost, val.lowercased() == urlHost {
+                        continue
+                    }
+                    parts.append("-H \(quote("\(key): \(val)"))")
                 }
             }
         }
 
-        if let bodyData = requestBody?.decodedData, !bodyData.isEmpty,
-           let bodyStr = String(data: bodyData, encoding: .utf8) {
-            parts.append("--data-raw \(shellQuote(bodyStr))")
+        var binaryPipePrefix: String?
+        if let bodyData, !bodyData.isEmpty {
+            if !bodyData.contains(0), let bodyStr = String(data: bodyData, encoding: .utf8) {
+                parts.append("--data-raw \(quote(bodyStr))")
+            } else {
+                let b64 = bodyData.base64EncodedString()
+                binaryPipePrefix = "printf '%s' '\(b64)' | base64 -d | "
+                parts.append("--data-binary @-")
+            }
         }
 
-        parts.append(shellQuote(detail?.url ?? summary.url))
-        return parts.joined(separator: " \\\n  ")
+        parts.append("-- \(quote(targetURL))")
+        let curlCmd = parts.joined(separator: " \\\n  ")
+        if let binaryPipePrefix {
+            return binaryPipePrefix + curlCmd
+        }
+        return curlCmd
     }
 
-    func exportCapturesHARFileURL() async throws -> URL {
+    func exportCapturesHARFileURL(exchanges providedExchanges: [ConcordMitmExchangeSummary]? = nil) async throws -> URL {
         guard isConnected else {
             throw NSError(domain: "ConcordHAR", code: 1, userInfo: [NSLocalizedDescriptionKey: "隧道未运行"])
         }
-        await refreshMitmCaptures()
-        let exchanges = mitmCaptureAnswer?.exchanges ?? []
-        var entries: [[String: Any]] = []
-
-        for ex in exchanges.prefix(40) {
-            let (detail, reqBody, respBody) = await fetchMitmExchangeDetail(id: ex.id)
-            var reqHeaders: [[String: String]] = []
-            if let hdrs = detail?.requestHeader {
-                for (k, vals) in hdrs {
-                    for v in vals { reqHeaders.append(["name": k, "value": v]) }
-                }
-            }
-            var respHeaders: [[String: String]] = []
-            if let hdrs = detail?.responseHeader {
-                for (k, vals) in hdrs {
-                    for v in vals { respHeaders.append(["name": k, "value": v]) }
-                }
-            }
-
-            var requestObj: [String: Any] = [
-                "method": ex.method,
-                "url": ex.url,
-                "httpVersion": detail?.proto ?? "HTTP/1.1",
-                "cookies": [[String: Any]](),
-                "headers": reqHeaders,
-                "queryString": [[String: Any]](),
-                "headersSize": -1,
-                "bodySize": ex.requestSize
-            ]
-            if let qb = reqBody?.decodedData, !qb.isEmpty {
-                requestObj["postData"] = [
-                    "mimeType": "application/octet-stream",
-                    "text": String(data: qb, encoding: .utf8) ?? qb.base64EncodedString()
-                ]
-            }
-
-            var contentObj: [String: Any] = [
-                "size": ex.responseSize,
-                "mimeType": ex.contentType ?? "application/octet-stream"
-            ]
-            if let pb = respBody {
-                if let utf8 = pb.decodedData.flatMap({ String(data: $0, encoding: .utf8) }) {
-                    contentObj["text"] = utf8
-                } else {
-                    contentObj["text"] = pb.data
-                    contentObj["encoding"] = "base64"
-                }
-            }
-
-            let entry: [String: Any] = [
-                "startedDateTime": ex.start,
-                "time": ex.duration,
-                "request": requestObj,
-                "response": [
-                    "status": ex.status,
-                    "statusText": "",
-                    "httpVersion": detail?.proto ?? "HTTP/1.1",
-                    "cookies": [[String: Any]](),
-                    "headers": respHeaders,
-                    "content": contentObj,
-                    "redirectURL": "",
-                    "headersSize": -1,
-                    "bodySize": ex.responseSize
-                ],
-                "cache": [String: Any](),
-                "timings": [
-                    "send": 0,
-                    "wait": detail?.ttfb ?? ex.duration,
-                    "receive": max(0, ex.duration - (detail?.ttfb ?? 0))
-                ]
-            ]
-            entries.append(entry)
+        let targetExchanges: [ConcordMitmExchangeSummary]
+        if let providedExchanges {
+            targetExchanges = providedExchanges
+        } else {
+            await refreshMitmCaptures()
+            targetExchanges = mitmCaptureAnswer?.exchanges ?? []
         }
 
-        let harRoot: [String: Any] = [
-            "log": [
-                "version": "1.2",
-                "creator": [
-                    "name": "Concord iOS",
-                    "version": "1.2.0"
-                ],
-                "entries": entries
-            ]
-        ]
+        var entries: [[String: Any]] = []
+        for ex in targetExchanges.prefix(40) {
+            let (detail, reqBody, respBody) = await fetchMitmExchangeDetail(id: ex.id)
+            entries.append(
+                ConcordHarBuilder.buildEntry(
+                    summary: ex,
+                    detail: detail,
+                    reqBody: reqBody,
+                    respBody: respBody,
+                    includeBodies: true
+                )
+            )
+        }
+
+        let harRoot = ConcordHarBuilder.buildDocument(entries: entries, creatorName: "Concord iOS")
         let data = try JSONSerialization.data(withJSONObject: harRoot, options: [.prettyPrinted])
         let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("Concord-Captures.har")
         try data.write(to: outURL, options: .atomic)
@@ -1131,7 +1560,18 @@ final class ConcordStore: ObservableObject {
     // MARK: - Profiles & Subscriptions
 
     func setActiveProfile(_ id: UUID) async {
+        guard activeProfileId != id else { return }
+        if let oldIdx = profiles.firstIndex(where: { $0.id == activeProfileId }) {
+            profiles[oldIdx].selections = proxySelections
+        }
         activeProfileId = id
+        if let newIdx = profiles.firstIndex(where: { $0.id == id }) {
+            proxySelections = profiles[newIdx].selections ?? [:]
+        } else {
+            proxySelections = [:]
+        }
+        outboundIpProbe = nil
+        diagnosticSteps = []
         saveState()
         await hotReloadTunnelIfConnected()
     }
@@ -1139,10 +1579,18 @@ final class ConcordStore: ObservableObject {
     func setRoutingMode(_ mode: String) async {
         guard networkOptions.routingMode != mode else { return }
         networkOptions.routingMode = mode
-        saveState()
+        outboundIpProbe = nil
+        diagnosticSteps = []
+
         if isConnected {
-            _ = try? await callTunnelRPC(method: "config.patch", params: ["mode": mode])
-            await hotReloadTunnelIfConnected()
+            do {
+                _ = try await callTunnelRPC(method: "config.patch", params: ["mode": mode])
+                _ = await persistLaunchConfigurationToKeychainAndPreferences()
+            } catch {
+                await hotReloadTunnelIfConnected()
+            }
+        } else {
+            saveState()
         }
     }
 
@@ -1156,8 +1604,7 @@ final class ConcordStore: ObservableObject {
 
         let (yamlText, quota, resolvedName) = try await fetchRemoteSubscription(url: url, preferredName: name)
         let issues = try await validateComposedYAML(baseYAML: yamlText)
-        let fatalErrors = issues.filter { ($0.severity ?? "error") == "error" }
-        if !fatalErrors.isEmpty, let first = fatalErrors.first {
+        if let first = issues.first {
             throw NSError(
                 domain: "ConcordProfile",
                 code: 422,
@@ -1165,39 +1612,58 @@ final class ConcordStore: ObservableObject {
             )
         }
 
+        if let oldIdx = profiles.firstIndex(where: { $0.id == activeProfileId }) {
+            profiles[oldIdx].selections = proxySelections
+        }
+
         let newProfile = ConcordProfileItem(
             name: resolvedName,
             subscriptionURL: trimmedURL,
             yamlText: yamlText,
             updatedAt: Date(),
-            quota: quota
+            quota: quota,
+            selections: [:]
         )
         profiles.append(newProfile)
         activeProfileId = newProfile.id
+        proxySelections = [:]
+        outboundIpProbe = nil
         saveState()
         showBanner("订阅「\(resolvedName)」已导入")
         await hotReloadTunnelIfConnected()
     }
 
     func updateSubscriptionProfile(_ profileId: UUID) async {
-        guard let idx = profiles.firstIndex(where: { $0.id == profileId }),
-              let subURL = profiles[idx].subscriptionURL,
+        guard let initialIdx = profiles.firstIndex(where: { $0.id == profileId }),
+              let subURL = profiles[initialIdx].subscriptionURL,
               let url = URL(string: subURL) else {
             return
         }
+        let existingName = profiles[initialIdx].name
         isBusy = true
         defer { isBusy = false }
 
         do {
-            let (yamlText, quota, _) = try await fetchRemoteSubscription(url: url, preferredName: profiles[idx].name)
-            profiles[idx].yamlText = yamlText
-            profiles[idx].updatedAt = Date()
-            if let quota {
-                profiles[idx].quota = quota
+            let (yamlText, quota, _) = try await fetchRemoteSubscription(url: url, preferredName: existingName)
+            let issues = try await validateComposedYAML(baseYAML: yamlText)
+            if let first = issues.first {
+                throw NSError(
+                    domain: "ConcordProfile",
+                    code: 422,
+                    userInfo: [NSLocalizedDescriptionKey: "远端返回的配置校验未通过（已保留原配置）：\(first.message)"]
+                )
             }
+
+            guard let currentIdx = profiles.firstIndex(where: { $0.id == profileId }) else {
+                return
+            }
+            profiles[currentIdx].yamlText = yamlText
+            profiles[currentIdx].updatedAt = Date()
+            profiles[currentIdx].quota = quota
             saveState()
-            showBanner("已更新订阅「\(profiles[idx].name)」")
+            showBanner("已更新订阅「\(profiles[currentIdx].name)」")
             if activeProfileId == profileId {
+                outboundIpProbe = nil
                 await hotReloadTunnelIfConnected()
             }
         } catch {
@@ -1206,40 +1672,57 @@ final class ConcordStore: ObservableObject {
     }
 
     func saveManualProfile(existingId: UUID?, name: String, subscriptionURL: String?, yamlText: String) async {
-        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未命名配置" : name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "未命名配置"
+            : name.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSub = subscriptionURL?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedSub = (cleanSub?.isEmpty == false) ? cleanSub : nil
 
         if let existingId, let idx = profiles.firstIndex(where: { $0.id == existingId }) {
+            let urlChanged = (profiles[idx].subscriptionURL != normalizedSub)
             profiles[idx].name = cleanName
             profiles[idx].subscriptionURL = normalizedSub
             profiles[idx].yamlText = yamlText
             profiles[idx].updatedAt = Date()
+            if normalizedSub == nil || urlChanged {
+                profiles[idx].quota = nil
+            }
             saveState()
             if activeProfileId == existingId {
+                outboundIpProbe = nil
                 await hotReloadTunnelIfConnected()
             }
         } else {
+            if let oldIdx = profiles.firstIndex(where: { $0.id == activeProfileId }) {
+                profiles[oldIdx].selections = proxySelections
+            }
             let item = ConcordProfileItem(
                 name: cleanName,
                 subscriptionURL: normalizedSub,
                 yamlText: yamlText,
-                updatedAt: Date()
+                updatedAt: Date(),
+                selections: [:]
             )
             profiles.append(item)
             activeProfileId = item.id
+            proxySelections = [:]
+            outboundIpProbe = nil
             saveState()
             await hotReloadTunnelIfConnected()
         }
     }
 
     func deleteProfiles(at offsets: IndexSet) async {
+        let previousActiveId = activeProfileId
         profiles.remove(atOffsets: offsets)
         if profiles.isEmpty {
             profiles = [.builtInDefault]
         }
-        if !profiles.contains(where: { $0.id == activeProfileId }) {
+        if !profiles.contains(where: { $0.id == previousActiveId }) {
             activeProfileId = profiles.first?.id
+            proxySelections = profiles.first?.selections ?? [:]
+            outboundIpProbe = nil
+            diagnosticSteps = []
             await hotReloadTunnelIfConnected()
         } else {
             saveState()
@@ -1248,6 +1731,7 @@ final class ConcordStore: ObservableObject {
 
     func validateComposedYAML(baseYAML: String) async throws -> [ConcordValidateIssue] {
         try await ConcordCoreSession.shared.ensureInitialized(homeURL: localCoreHomeURL, workerThreads: 1)
+        seedAllInspectorResources()
         let composed = ProfileComposer.compose(
             baseYAML: baseYAML,
             routingMode: networkOptions.routingMode,
@@ -1262,7 +1746,7 @@ final class ConcordStore: ObservableObject {
 
     private func fetchRemoteSubscription(url: URL, preferredName: String) async throws -> (String, SubscriptionQuota?, String) {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
-        req.setValue("ClashMetaForAndroid/2.11.5 mihomo/1.19.34 Concord/0.1.1", forHTTPHeaderField: "User-Agent")
+        req.setValue("ClashMetaForAndroid/2.11.5 mihomo/1.19.34 Concord/\(ConcordAppInfo.version)", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: req)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw NSError(
@@ -1271,7 +1755,8 @@ final class ConcordStore: ObservableObject {
                 userInfo: [NSLocalizedDescriptionKey: "HTTP 状态码 \(http.statusCode)"]
             )
         }
-        guard var text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard var text = String(data: data, encoding: .utf8),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw NSError(
                 domain: "ConcordSubscription",
                 code: -1,
@@ -1279,58 +1764,132 @@ final class ConcordStore: ObservableObject {
             )
         }
 
-        if !text.contains("proxies:") && !text.contains("proxy-providers:") && !text.contains("rules:") {
-            try? await ConcordCoreSession.shared.ensureInitialized(homeURL: localCoreHomeURL, workerThreads: 1)
-            if let convertedRaw = try? await ConcordCoreSession.shared.convertSubscriptionText(
+        let normalized = ProfileComposer.normalizeRawText(text)
+        let trimmedLeading = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerPrefix = String(trimmedLeading.prefix(512)).lowercased()
+
+        // Friendly format detection for common non-Clash subscription formats
+        if lowerPrefix.hasPrefix("<!doctype html") || lowerPrefix.hasPrefix("<html") {
+            throw NSError(
+                domain: "ConcordSubscription",
+                code: 415,
+                userInfo: [NSLocalizedDescriptionKey: "订阅链接返回了 HTML 网页而非配置文件，请检查链接或网络认证状态"]
+            )
+        }
+        if trimmedLeading.hasPrefix("#!MANAGED-CONFIG")
+            || (normalized.contains("\n[General]") && normalized.contains("\n[Proxy]"))
+            || (trimmedLeading.hasPrefix("[General]") && normalized.contains("\n[Proxy]")) {
+            throw NSError(
+                domain: "ConcordSubscription",
+                code: 415,
+                userInfo: [NSLocalizedDescriptionKey: "检测到 Surge 配置文件 (.conf)，请改用 Clash / Mihomo YAML 格式订阅链接（如在 Sub-Store 后追加 ?target=ClashMeta）"]
+            )
+        }
+        if trimmedLeading.hasPrefix("{"),
+           let jsonObj = (try? JSONSerialization.jsonObject(with: Data(trimmedLeading.utf8))) as? [String: Any],
+           jsonObj["outbounds"] != nil && jsonObj["proxies"] == nil {
+            throw NSError(
+                domain: "ConcordSubscription",
+                code: 415,
+                userInfo: [NSLocalizedDescriptionKey: "检测到 Sing-box JSON 配置格式，请切换为 Clash / Mihomo 格式订阅链接"]
+            )
+        }
+
+        let hasClashKeys = ProfileComposer.containsTopLevelKey("proxies", in: normalized)
+            || ProfileComposer.containsTopLevelKey("proxy-providers", in: normalized)
+            || ProfileComposer.containsTopLevelKey("rules", in: normalized)
+
+        if !hasClashKeys {
+            try await ConcordCoreSession.shared.ensureInitialized(homeURL: localCoreHomeURL, workerThreads: 1)
+            let convertedRaw = try await ConcordCoreSession.shared.convertSubscriptionText(
                 homeURL: localCoreHomeURL,
-                rawText: text
-            ),
-               let obj = try? JSONSerialization.jsonObject(with: convertedRaw) as? [String: Any],
-               let proxiesObj = obj["proxies"] as? [[String: Any]],
-               !proxiesObj.isEmpty,
-               let proxiesJSON = try? JSONSerialization.data(withJSONObject: proxiesObj),
-               let proxiesJSONStr = String(data: proxiesJSON, encoding: .utf8) {
-                let names = proxiesObj.compactMap { $0["name"] as? String }.map { ProfileComposer.jsonQuoted($0) }.joined(separator: ", ")
-                text = """
-                mode: rule
-                proxies: \(proxiesJSONStr)
-                proxy-groups:
-                  - name: Proxy
-                    type: select
-                    proxies: [\(names), DIRECT]
-                rules:
-                  - GEOIP,LAN,DIRECT,no-resolve
-                  - MATCH,Proxy
-                """
+                rawText: normalized
+            )
+            if let obj = try? JSONSerialization.jsonObject(with: convertedRaw) as? [String: Any],
+               var proxiesObj = obj["proxies"] as? [[String: Any]],
+               !proxiesObj.isEmpty {
+                // Deduplicate node names and prevent colliding with reserved `DIRECT` / `REJECT` / `Proxy`
+                var usedNames: Set<String> = ["DIRECT", "REJECT", "Proxy", "GLOBAL"]
+                var orderedNames: [String] = []
+                for i in proxiesObj.indices {
+                    let rawName = ((proxiesObj[i]["name"] as? String) ?? "节点 \(i + 1)")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let baseName = rawName.isEmpty ? "节点 \(i + 1)" : rawName
+                    var uniqueName = baseName
+                    var counter = 2
+                    while usedNames.contains(uniqueName) {
+                        uniqueName = "\(baseName) #\(counter)"
+                        counter += 1
+                    }
+                    usedNames.insert(uniqueName)
+                    proxiesObj[i]["name"] = uniqueName
+                    orderedNames.append(uniqueName)
+                }
+
+                if let proxiesJSON = try? JSONSerialization.data(withJSONObject: proxiesObj),
+                   let proxiesJSONStr = String(data: proxiesJSON, encoding: .utf8) {
+                    let quotedNames = orderedNames.map { ProfileComposer.jsonQuoted($0) }.joined(separator: ", ")
+                    text = """
+                    mode: rule
+                    unified-delay: true
+                    tcp-concurrent: true
+                    dns:
+                      enable: true
+                      ipv6: false
+                      enhanced-mode: fake-ip
+                      fake-ip-range: 198.18.0.1/16
+                      default-nameserver:
+                        - 223.5.5.5
+                        - 119.29.29.29
+                      nameserver:
+                        - https://dns.alidns.com/dns-query
+                        - https://doh.pub/dns-query
+                    proxies: \(proxiesJSONStr)
+                    proxy-groups:
+                      - name: Proxy
+                        type: select
+                        proxies: [\(quotedNames), DIRECT]
+                    rules:
+                      - GEOIP,LAN,DIRECT,no-resolve
+                      - MATCH,Proxy
+                    """
+                }
             }
         }
 
         var quota: SubscriptionQuota?
+        var headerTitle: String?
         if let http = response as? HTTPURLResponse {
             for (k, v) in http.allHeaderFields {
-                if String(describing: k).lowercased() == "subscription-userinfo" {
-                    quota = SubscriptionQuota.parse(headerValue: String(describing: v))
-                    break
+                let lowerKey = String(describing: k).lowercased()
+                let valStr = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
+                if lowerKey == "subscription-userinfo" {
+                    quota = SubscriptionQuota.parse(headerValue: valStr)
+                } else if lowerKey == "profile-title", !valStr.isEmpty {
+                    if valStr.lowercased().hasPrefix("base64:"),
+                       let decoded = Data(base64Encoded: String(valStr.dropFirst(7))),
+                       let title = String(data: decoded, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !title.isEmpty {
+                        headerTitle = title
+                    } else {
+                        headerTitle = valStr
+                    }
                 }
             }
         }
 
         let trimmedPreferred = preferredName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalName = trimmedPreferred.isEmpty ? (url.host ?? "远程订阅") : trimmedPreferred
+        let finalName = !trimmedPreferred.isEmpty
+            ? trimmedPreferred
+            : (headerTitle ?? url.host ?? "远程订阅")
         return (text, quota, finalName)
     }
 
     // MARK: - Surge / Loon / QX / Stash Modules, Script Resource Cache & Panels
 
-    var activeModulePanels: [SurgeModulePanelDef] {
-        modules
-            .filter(\.enabled)
-            .flatMap { ModuleResourceSupport.parsePanelsAndTaskScripts(for: $0).panels }
-    }
-
     func inspectModuleText(_ rawText: String, arguments: [String: String] = [:]) async throws -> ConcordMitmModuleView {
         try await ConcordCoreSession.shared.ensureInitialized(homeURL: localCoreHomeURL, workerThreads: 1)
-        ModuleResourceSupport.seedInspectorManagedResources(modules: modules, homeURL: localCoreHomeURL)
+        seedAllInspectorResources()
         let params: [String: Any] = [
             "text": rawText,
             "arguments": arguments,
@@ -1340,16 +1899,13 @@ final class ConcordStore: ObservableObject {
         return try await ConcordCoreSession.shared.call(method: "mitm.readModule", paramsObject: params)
     }
 
-    /// Downloads any remote `script-path` / `jq-path` URLs referenced in `rawText` (with jsDelivr mirror fallback),
-    /// merges them with `existingCache`, and seeds `localCoreHomeURL` before returning the updated map.
     private func prefetchModuleResources(
         rawText: String,
         existingCache: [String: String]?,
         forceRefresh: Bool
     ) async -> (cache: [String: String], failures: [String]) {
         let urls = ModuleResourceSupport.extractRemoteResourceURLs(from: rawText)
-        var cache = existingCache ?? [:]
-        cache = cache.filter { urls.contains($0.key) }
+        var cache = (existingCache ?? [:]).filter { urls.contains($0.key) }
         var failures: [String] = []
 
         for url in urls {
@@ -1391,18 +1947,19 @@ final class ConcordStore: ObservableObject {
             if updatedCache != current {
                 modules[idx].cachedScripts = updatedCache
                 if let view = try? await inspectModuleText(modules[idx].rawText, arguments: modules[idx].arguments) {
-                    modules[idx].issueCount = view.issues.values.reduce(0) { $0 + $1.count }
+                    modules[idx].issueCount = view.issues.values.reduce(0) { $0 + $1.count } + (view.off?.count ?? 0)
                 }
                 didUpdateAny = true
             }
         }
         if didUpdateAny {
+            seedAllInspectorResources()
             saveState()
             await hotReloadTunnelIfConnected()
         }
     }
 
-    func syncModuleScripts(moduleId: UUID, forceRefresh: Bool = true, silent: Bool = false) async {
+    func syncModuleScripts(moduleId: UUID, forceRefresh: Bool = true, silent: Bool = false, deferHotReload: Bool = false) async {
         guard let idx = modules.firstIndex(where: { $0.id == moduleId }) else { return }
         guard !syncingModuleIds.contains(moduleId) else { return }
         syncingModuleIds.insert(moduleId)
@@ -1424,14 +1981,16 @@ final class ConcordStore: ObservableObject {
         )
 
         if let currentIdx = modules.firstIndex(where: { $0.id == moduleId }) {
-            modules[currentIdx].cachedScripts = updatedCache
-            ModuleResourceSupport.seedInspectorManagedResources(modules: modules, homeURL: localCoreHomeURL)
+            modules[currentIdx].cachedScripts = updatedCache.isEmpty ? nil : updatedCache
+            seedAllInspectorResources()
             if let view = try? await inspectModuleText(modules[currentIdx].rawText, arguments: modules[currentIdx].arguments) {
-                modules[currentIdx].issueCount = view.issues.values.reduce(0) { $0 + $1.count }
+                modules[currentIdx].issueCount = view.issues.values.reduce(0) { $0 + $1.count } + (view.off?.count ?? 0)
             }
             modules[currentIdx].updatedAt = Date()
-            saveState()
-            await hotReloadTunnelIfConnected()
+            if !deferHotReload {
+                saveState()
+                await hotReloadTunnelIfConnected()
+            }
         }
 
         if !silent {
@@ -1461,20 +2020,21 @@ final class ConcordStore: ObservableObject {
         fallbackName: String,
         sourceURL: String?,
         rawText: String,
-        arguments: [String: String]
+        arguments: [String: String],
+        forceRefreshScripts: Bool = false,
+        deferHotReload: Bool = false
     ) async throws {
         let priorCache = existingId.flatMap { id in modules.first(where: { $0.id == id })?.cachedScripts }
         let (prefetchedScripts, _) = await prefetchModuleResources(
             rawText: rawText,
             existingCache: priorCache,
-            forceRefresh: false
+            forceRefresh: forceRefreshScripts
         )
 
         let view = try await inspectModuleText(rawText, arguments: arguments)
 
-        var mergedArgs = arguments
         let validArgKeys = Set(view.arguments.map(\.name))
-        mergedArgs = mergedArgs.filter { validArgKeys.contains($0.key) }
+        var mergedArgs = arguments.filter { validArgKeys.contains($0.key) }
         for arg in view.arguments where mergedArgs[arg.name] == nil {
             mergedArgs[arg.name] = arg.defaultValue
         }
@@ -1483,7 +2043,7 @@ final class ConcordStore: ObservableObject {
         let rewriteLines = rewriteKeys.reduce(0) { acc, key in
             acc + (view.views[key]?.count ?? 0)
         }
-        let issueTotal = view.issues.values.reduce(0) { $0 + $1.count }
+        let issueTotal = view.issues.values.reduce(0) { $0 + $1.count } + (view.off?.count ?? 0)
         let resolvedName = (view.meta.name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? (fallbackName.isEmpty ? "未命名模块" : fallbackName)
 
@@ -1527,9 +2087,11 @@ final class ConcordStore: ObservableObject {
             modules.append(item)
         }
 
-        ModuleResourceSupport.seedInspectorManagedResources(modules: modules, homeURL: localCoreHomeURL)
-        saveState()
-        await hotReloadTunnelIfConnected()
+        seedAllInspectorResources()
+        if !deferHotReload {
+            saveState()
+            await hotReloadTunnelIfConnected()
+        }
     }
 
     func toggleModule(_ moduleId: UUID, enabled: Bool) async {
@@ -1550,33 +2112,31 @@ final class ConcordStore: ObservableObject {
                   let urlStr = mod.sourceURL else { continue }
             if let text = try? await ModuleResourceSupport.fetchUTF8WithMirrorFallback(urlString: urlStr),
                !text.isEmpty {
-                let (refreshedScripts, _) = await prefetchModuleResources(
-                    rawText: text,
-                    existingCache: mod.cachedScripts,
-                    forceRefresh: true
-                )
-                if let idx = modules.firstIndex(where: { $0.id == id }) {
-                    modules[idx].cachedScripts = refreshedScripts.isEmpty ? nil : refreshedScripts
-                }
                 try? await saveOrUpdateModule(
                     existingId: mod.id,
                     fallbackName: mod.name,
                     sourceURL: mod.sourceURL,
                     rawText: text,
-                    arguments: mod.arguments
+                    arguments: mod.arguments,
+                    forceRefreshScripts: true,
+                    deferHotReload: true
                 )
                 updatedCount += 1
             }
         }
-        if isConnected {
-            _ = try? await callTunnelRPC(method: "mitm.fetchModule", params: [:])
-            await refreshModuleStatuses()
-        }
+
+        saveState()
+        await hotReloadTunnelIfConnected()
         showBanner("已更新 \(updatedCount) 个远程模块及脚本")
     }
 
     func deleteModules(at offsets: IndexSet) async {
+        let removedEngineKeys = offsets.compactMap { offsets.contains($0) && $0 < modules.count ? modules[$0].engineKey : nil }
         modules.remove(atOffsets: offsets)
+        for key in removedEngineKeys {
+            panelStates = panelStates.filter { !$0.key.hasPrefix("\(key)|") }
+        }
+        seedAllInspectorResources()
         await hotReloadTunnelIfConnected()
     }
 
@@ -1597,11 +2157,14 @@ final class ConcordStore: ObservableObject {
     func refetchModuleScripts(engineKey: String?) async {
         if let engineKey,
            let matched = modules.first(where: { $0.engineKey == engineKey }) {
-            await syncModuleScripts(moduleId: matched.id, forceRefresh: true, silent: false)
+            await syncModuleScripts(moduleId: matched.id, forceRefresh: true, silent: false, deferHotReload: false)
         } else {
-            for mod in modules {
-                await syncModuleScripts(moduleId: mod.id, forceRefresh: true, silent: true)
+            let ids = modules.map(\.id)
+            for id in ids {
+                await syncModuleScripts(moduleId: id, forceRefresh: true, silent: true, deferHotReload: true)
             }
+            saveState()
+            await hotReloadTunnelIfConnected()
             showBanner("全部模块远程脚本资源已同步")
         }
         if isConnected {
@@ -1640,8 +2203,13 @@ final class ConcordStore: ObservableObject {
                     if let t = obj["title"] as? String, !t.isEmpty {
                         parsedTitle = t
                     }
-                    if let c = obj["content"] as? String, !c.isEmpty {
+                    if let c = obj["content"] as? String {
                         parsedContent = c
+                    } else if let n = obj["content"] as? NSNumber {
+                        parsedContent = n.stringValue
+                    } else {
+                        // Do NOT render raw `{"title":...,"style":...}` JSON if `content` was omitted!
+                        parsedContent = ""
                     }
                     if let s = obj["style"] as? String, !s.isEmpty {
                         parsedStyle = s
@@ -1712,7 +2280,7 @@ final class ConcordStore: ObservableObject {
         return (detailRes?.result, reqBodyRes?.result, respBodyRes?.result)
     }
 
-    // MARK: - Proxy Groups, Delay Tests & Providers
+    // MARK: - Proxy Groups, Bounded-Concurrency Delay Tests & Providers
 
     func refreshProxyGroups() async {
         guard isConnected else { return }
@@ -1736,13 +2304,18 @@ final class ConcordStore: ObservableObject {
         } else {
             proxySelections[group] = proxy
         }
+        outboundIpProbe = nil
         saveState()
-        guard isConnected else { return }
+        guard isConnected else {
+            showBanner("已预选「\(proxy.isEmpty ? "自动优选" : proxy)」，启动 VPN 后自动应用")
+            return
+        }
         do {
             _ = try await callTunnelRPC(
                 method: "proxy.select",
                 params: ["group": group, "proxy": proxy]
             )
+            _ = await persistLaunchConfigurationToKeychainAndPreferences()
             await refreshProxyGroups()
         } catch {
             errorMessage = "切换节点失败：\(error.localizedDescription)"
@@ -1764,70 +2337,87 @@ final class ConcordStore: ObservableObject {
         }
     }
 
+    /// Sliding-window bounded concurrency (`maxConcurrency = 8`) keeps PacketTunnel well under 50 MB
+    /// even when benchmarking 200+ nodes!
+    private func runBoundedDelayProbes(targets: [(member: String, url: String)]) async {
+        guard !targets.isEmpty else { return }
+        let maxConcurrency = 8
+        let timeoutMs = max(500, min(15000, networkOptions.delayTestTimeoutMs))
+        var pendingBatch: [String: Int] = [:]
+
+        await withTaskGroup(of: (String, Int?).self) { taskGroup in
+            var nextIndex = 0
+            let initialCount = min(maxConcurrency, targets.count)
+            while nextIndex < initialCount {
+                let item = targets[nextIndex]
+                nextIndex += 1
+                taskGroup.addTask { [weak self] in
+                    guard let self else { return (item.member, nil) }
+                    let res: ConcordDelayResult? = try? await self.callTunnelDecoded(
+                        method: "delay.test",
+                        params: ["proxy": item.member, "url": item.url, "timeout": timeoutMs]
+                    )
+                    return (item.member, res?.value)
+                }
+            }
+
+            while let (member, val) in await taskGroup.next() {
+                if let val {
+                    pendingBatch[member] = val
+                    if pendingBatch.count >= 8 {
+                        nodeDelays.merge(pendingBatch) { _, new in new }
+                        pendingBatch.removeAll(keepingCapacity: true)
+                    }
+                }
+                if nextIndex < targets.count {
+                    let nextItem = targets[nextIndex]
+                    nextIndex += 1
+                    taskGroup.addTask { [weak self] in
+                        guard let self else { return (nextItem.member, nil) }
+                        let res: ConcordDelayResult? = try? await self.callTunnelDecoded(
+                            method: "delay.test",
+                            params: ["proxy": nextItem.member, "url": nextItem.url, "timeout": timeoutMs]
+                        )
+                        return (nextItem.member, res?.value)
+                    }
+                }
+            }
+        }
+
+        if !pendingBatch.isEmpty {
+            nodeDelays.merge(pendingBatch) { _, new in new }
+        }
+    }
+
     func testGroupDelays(group: ConcordGroupInfo) async {
-        guard isConnected, let members = group.all, !members.isEmpty else { return }
+        guard isConnected,
+              !testingGroupNames.contains(group.name),
+              let members = group.all, !members.isEmpty else { return }
         testingGroupNames.insert(group.name)
         defer { testingGroupNames.remove(group.name) }
 
         let testURL = group.testUrl.isEmpty ? networkOptions.delayTestURL : group.testUrl
-        let timeoutMs = networkOptions.delayTestTimeoutMs
-        await withTaskGroup(of: (String, Int?).self) { taskGroup in
-            for member in members {
-                taskGroup.addTask { [weak self] in
-                    guard let self else { return (member, nil) }
-                    let res: ConcordDelayResult? = try? await self.callTunnelDecoded(
-                        method: "delay.test",
-                        params: [
-                            "proxy": member,
-                            "url": testURL,
-                            "timeout": timeoutMs
-                        ]
-                    )
-                    return (member, res?.value)
-                }
-            }
-            for await (member, val) in taskGroup {
-                if let val {
-                    nodeDelays[member] = val
-                }
-            }
-        }
+        let targets = members.map { (member: $0, url: testURL) }
+        await runBoundedDelayProbes(targets: targets)
         await refreshProxyGroups()
     }
 
     func testAllVisibleGroups() async {
-        guard isConnected, let pg = proxyGroups else { return }
+        guard isConnected, !isTestingAllGroups, let pg = proxyGroups else { return }
         isTestingAllGroups = true
         defer { isTestingAllGroups = false }
 
-        var uniqueTargets: [(String, String)] = []
+        var uniqueTargets: [(member: String, url: String)] = []
         var seen = Set<String>()
         for g in pg.groups where !g.hidden {
             let url = g.testUrl.isEmpty ? networkOptions.delayTestURL : g.testUrl
             for m in g.all ?? [] where !seen.contains(m) {
                 seen.insert(m)
-                uniqueTargets.append((m, url))
+                uniqueTargets.append((member: m, url: url))
             }
         }
 
-        let timeoutMs = networkOptions.delayTestTimeoutMs
-        await withTaskGroup(of: (String, Int?).self) { taskGroup in
-            for (member, url) in uniqueTargets {
-                taskGroup.addTask { [weak self] in
-                    guard let self else { return (member, nil) }
-                    let res: ConcordDelayResult? = try? await self.callTunnelDecoded(
-                        method: "delay.test",
-                        params: ["proxy": member, "url": url, "timeout": timeoutMs]
-                    )
-                    return (member, res?.value)
-                }
-            }
-            for await (member, val) in taskGroup {
-                if let val {
-                    nodeDelays[member] = val
-                }
-            }
-        }
+        await runBoundedDelayProbes(targets: uniqueTargets)
         await refreshProxyGroups()
         showBanner("已完成 \(uniqueTargets.count) 个策略节点的延迟测试")
     }
@@ -1863,7 +2453,7 @@ final class ConcordStore: ObservableObject {
         guard isConnected else { return }
         _ = try? await callTunnelRPC(method: "connection.close", params: ["all": true])
         await pollRuntimeSnapshot()
-        showBanner("已断开全部活跃连接")
+        showBanner("已断开全部活动连接")
     }
 
     func clearTunnelLogs() async {
@@ -1882,6 +2472,13 @@ final class ConcordStore: ObservableObject {
             return
         }
         runtimeSnapshot = snap
+        if let liveMode = snap.activeRoutingMode,
+           ["rule", "global", "direct"].contains(liveMode),
+           networkOptions.routingMode != liveMode {
+            networkOptions.routingMode = liveMode
+            scheduleSaveState()
+        }
+
         peakDownRate = max(peakDownRate, snap.traffic.down)
         peakUpRate = max(peakUpRate, snap.traffic.up)
 
@@ -1945,11 +2542,14 @@ final class ConcordStore: ObservableObject {
     }
 
     func showBanner(_ text: String) {
+        bannerDismissTask?.cancel()
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
         bannerMessage = text
-        Task {
-            try? await Task.sleep(nanoseconds: 2_800_000_000)
-            if bannerMessage == text {
-                bannerMessage = nil
+        bannerDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            guard let self, !Task.isCancelled else { return }
+            if self.bannerMessage == text {
+                self.bannerMessage = nil
             }
         }
     }

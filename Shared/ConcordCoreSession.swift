@@ -44,22 +44,32 @@ private func concordDeliverTrampoline(
     data: UnsafePointer<UInt8>?,
     len: Int
 ) -> Bool {
-    guard let context else { return false }
-    let box = Unmanaged<CallbackBox>.fromOpaque(context).takeUnretainedValue()
-    guard let owner = box.owner else { return false }
-    if let data, len > 0 {
-        let payload = Data(bytes: data, count: len)
-        owner.handleIncomingMessage(payload)
+    autoreleasepool {
+        guard let context else { return false }
+        let box = Unmanaged<CallbackBox>.fromOpaque(context).takeUnretainedValue()
+        guard let owner = box.owner else { return false }
+        if let data, len > 0 {
+            let payload = Data(bytes: data, count: len)
+            owner.enqueueIncomingMessage(payload)
+        }
+        return true
     }
-    return true
 }
 
 private func concordReleaseTrampoline(context: UnsafeMutableRawPointer?) {
-    guard let context else { return }
-    Unmanaged<CallbackBox>.fromOpaque(context).release()
+    autoreleasepool {
+        guard let context else { return }
+        Unmanaged<CallbackBox>.fromOpaque(context).release()
+    }
 }
 
-final class ConcordCoreSession {
+private actor CoreInitializationGate {
+    func run<T>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        try await operation()
+    }
+}
+
+final class ConcordCoreSession: @unchecked Sendable {
     static let shared = ConcordCoreSession()
 
     struct StreamSubscription {
@@ -68,12 +78,25 @@ final class ConcordCoreSession {
         let snapshotData: Data?
     }
 
+    private struct PendingWaiter {
+        let complete: (Result<Data, Error>) -> Void
+        let timeoutWorkItem: DispatchWorkItem
+    }
+
     private let lock = NSLock()
+    private let initGate = CoreInitializationGate()
+    /// Dedicated serial dispatch queue so Rust's 2 Tokio worker threads never block on Foundation
+    /// `JSONSerialization`, never leak ObjC TLS autorelease pools on persistent pthreads, and never
+    /// re-entrantly invoke `concord_send` inside `deliver`.
+    private let receiveQueue = DispatchQueue(label: "app.concord.ios.core.receive", qos: .utility)
+
     private var sessionId: UInt64 = 0
     private var initializedHome: String?
     private var nextRequestId: Int64 = 1
-    private var pendingWaiters: [Int64: (Result<Data, Error>) -> Void] = [:]
+    private var pendingWaiters: [Int64: PendingWaiter] = [:]
     private var streamHandlers: [UInt64: ([Data]) -> Void] = [:]
+    private var streamResyncHandlers: [UInt64: () -> Void] = [:]
+    private var earlyEventBuffer: [UInt64: (timestamp: Date, batches: [[Data]], resynced: Bool)] = [:]
 
     private init() {}
 
@@ -112,8 +135,25 @@ final class ConcordCoreSession {
         memoryLimitBytes: UInt64 = 0,
         memorySafetyMarginBytes: UInt64 = 0
     ) async throws {
+        try await initGate.run {
+            try await self.performEnsureInitialized(
+                homeURL: homeURL,
+                workerThreads: workerThreads,
+                memoryLimitBytes: memoryLimitBytes,
+                memorySafetyMarginBytes: memorySafetyMarginBytes
+            )
+        }
+    }
+
+    private func performEnsureInitialized(
+        homeURL: URL,
+        workerThreads: UInt32,
+        memoryLimitBytes: UInt64,
+        memorySafetyMarginBytes: UInt64
+    ) async throws {
         Self.configureTailscaleEnvironmentOnce()
         try FileManager.default.createDirectory(at: homeURL, withIntermediateDirectories: true)
+        Self.cleanupStaleStagingFiles(inHome: homeURL)
         Self.seedBundledGeoDatabaseIfNeeded(toHome: homeURL)
 
         var options = ConcordIosOptions(
@@ -128,39 +168,67 @@ final class ConcordCoreSession {
             throw ConcordCoreError.startFailed
         }
 
-        var needsHello = false
-        lock.lock()
-        if sessionId == 0 {
-            let box = CallbackBox(owner: self)
-            let opaque = Unmanaged.passRetained(box).toOpaque()
-            let sid = concord_open_callback(concordDeliverTrampoline, opaque, concordReleaseTrampoline)
-            if sid == 0 {
-                lock.unlock()
-                throw ConcordCoreError.sessionOpenFailed
-            }
-            sessionId = sid
-            needsHello = true
-        }
         let targetHome = homeURL.path
-        let needsInit = (initializedHome != targetHome) || needsHello
-        lock.unlock()
-
-        if needsHello {
-            let helloParams: [String: Any] = [
-                "protocol": ["min": 1, "max": 1],
-                "client": ["name": "Concord-iOS", "version": "1.2.5"]
-            ]
-            _ = try await callRaw(method: "core.hello", paramsObject: helloParams)
+        let (openedFreshSid, needsHello, needsInit): (UInt64?, Bool, Bool) = try lock.withLock {
+            var freshSid: UInt64?
+            var doHello = false
+            if sessionId == 0 {
+                let box = CallbackBox(owner: self)
+                let opaque = Unmanaged.passRetained(box).toOpaque()
+                // Note: per upstream `crates/ffi/src/abi.rs`, if `concord_open_callback` returns 0,
+                // `Callback::drop` has ALREADY called `concordReleaseTrampoline(opaque)`.
+                let sid = concord_open_callback(concordDeliverTrampoline, opaque, concordReleaseTrampoline)
+                if sid == 0 {
+                    throw ConcordCoreError.sessionOpenFailed
+                }
+                sessionId = sid
+                freshSid = sid
+                doHello = true
+            }
+            let doInit = (initializedHome != targetHome) || doHello
+            return (freshSid, doHello, doInit)
         }
 
-        if needsInit {
-            let initParams: [String: Any] = [
-                "home": targetHome
-            ]
-            _ = try await callRaw(method: "core.init", paramsObject: initParams)
-            lock.lock()
-            initializedHome = targetHome
-            lock.unlock()
+        do {
+            if needsHello {
+                let helloParams: [String: Any] = [
+                    "protocol": ["min": 1, "max": 1],
+                    "client": ["name": "Concord-iOS", "version": ConcordAppInfo.version]
+                ]
+                _ = try await callRaw(method: "core.hello", paramsObject: helloParams, timeoutSeconds: 10)
+            }
+
+            if needsInit {
+                let initParams: [String: Any] = [
+                    "home": targetHome
+                ]
+                _ = try await callRaw(method: "core.init", paramsObject: initParams, timeoutSeconds: 15)
+                lock.withLock {
+                    initializedHome = targetHome
+                }
+            }
+        } catch {
+            if let freshSid = openedFreshSid {
+                concord_close(freshSid)
+                lock.withLock {
+                    if sessionId == freshSid {
+                        sessionId = 0
+                        initializedHome = nil
+                    }
+                }
+            }
+            throw error
+        }
+    }
+
+    private static func cleanupStaleStagingFiles(inHome homeURL: URL) {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: homeURL, includingPropertiesForKeys: nil) else { return }
+        for item in items {
+            let name = item.lastPathComponent
+            if name.hasPrefix("validate-staging-") || name.hasPrefix("convert-staging-") {
+                try? fm.removeItem(at: item)
+            }
         }
     }
 
@@ -209,6 +277,8 @@ final class ConcordCoreSession {
         guard duplicated >= 0 else {
             throw ConcordCoreError.adoptFdFailed
         }
+        // Per upstream `crates/ffi/src/abi.rs`, `concord_adopt_fd` wraps `duplicated` in `OwnedFd`
+        // and closes it even when returning 0; do NOT call `Darwin.close(duplicated)` here.
         let handle = concord_adopt_fd(duplicated)
         guard handle > 0 else {
             throw ConcordCoreError.adoptFdFailed
@@ -248,6 +318,7 @@ final class ConcordCoreSession {
         paramsObject: Any = [String: Any](),
         timeoutSeconds: TimeInterval = 20
     ) async throws -> Data {
+        try Task.checkCancellation()
         let (sid, reqId) = try allocateRequest()
         let envelope: [String: Any] = [
             "jsonrpc": "2.0",
@@ -257,36 +328,68 @@ final class ConcordCoreSession {
         ]
         let payload = try JSONSerialization.data(withJSONObject: envelope)
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let lockRef = self.lock
-            lockRef.lock()
-            self.pendingWaiters[reqId] = { result in
-                continuation.resume(with: result)
-            }
-            lockRef.unlock()
-
-            let sent = payload.withUnsafeBytes { rawBuf -> Int32 in
-                let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress
-                return concord_send(sid, ptr, payload.count)
-            }
-
-            if sent == 0 {
-                lockRef.lock()
-                let waiter = self.pendingWaiters.removeValue(forKey: reqId)
-                lockRef.unlock()
-                waiter?(.failure(ConcordCoreError.sendFailed(method: method)))
-                return
-            }
-
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
-                guard let self else { return }
-                self.lock.lock()
-                let timedOutWaiter = self.pendingWaiters.removeValue(forKey: reqId)
-                self.lock.unlock()
-                if let timedOutWaiter {
-                    self.sendNotification(method: "$/cancel", params: ["id": reqId])
-                    timedOutWaiter(.failure(ConcordCoreError.timeout(method: method)))
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let workItem = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    let timedOut = self.lock.withLock {
+                        self.pendingWaiters.removeValue(forKey: reqId)
+                    }
+                    if let timedOut {
+                        self.sendNotification(method: "$/cancel", params: ["id": reqId])
+                        timedOut.complete(.failure(ConcordCoreError.timeout(method: method)))
+                    }
                 }
+
+                self.lock.withLock {
+                    self.pendingWaiters[reqId] = PendingWaiter(
+                        complete: { result in
+                            continuation.resume(with: result)
+                        },
+                        timeoutWorkItem: workItem
+                    )
+                }
+
+                let sent = payload.withUnsafeBytes { rawBuf -> Int32 in
+                    let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress
+                    return concord_send(sid, ptr, payload.count)
+                }
+
+                if sent == 0 {
+                    let failed = self.lock.withLock {
+                        self.pendingWaiters.removeValue(forKey: reqId)
+                    }
+                    failed?.timeoutWorkItem.cancel()
+                    failed?.complete(.failure(ConcordCoreError.sendFailed(method: method)))
+                    return
+                }
+
+                if Task.isCancelled {
+                    let cancelled = self.lock.withLock {
+                        self.pendingWaiters.removeValue(forKey: reqId)
+                    }
+                    if let cancelled {
+                        cancelled.timeoutWorkItem.cancel()
+                        self.sendNotification(method: "$/cancel", params: ["id": reqId])
+                        cancelled.complete(.failure(CancellationError()))
+                        return
+                    }
+                }
+
+                DispatchQueue.global(qos: .utility).asyncAfter(
+                    deadline: .now() + max(0.5, timeoutSeconds),
+                    execute: workItem
+                )
+            }
+        } onCancel: { [weak self] in
+            guard let self else { return }
+            let cancelled = self.lock.withLock {
+                self.pendingWaiters.removeValue(forKey: reqId)
+            }
+            if let cancelled {
+                cancelled.timeoutWorkItem.cancel()
+                self.sendNotification(method: "$/cancel", params: ["id": reqId])
+                cancelled.complete(.failure(CancellationError()))
             }
         }
     }
@@ -296,6 +399,9 @@ final class ConcordCoreSession {
     func subscribeStream(
         method: String,
         paramsObject: [String: Any] = [:],
+        timeoutSeconds: TimeInterval = 12,
+        onSnapshot: ((Data) -> Void)? = nil,
+        onResync: (() -> Void)? = nil,
         onBatch: @escaping ([Data]) -> Void
     ) async throws -> StreamSubscription {
         var mergedParams = paramsObject
@@ -315,20 +421,53 @@ final class ConcordCoreSession {
         ]
         let payload = try JSONSerialization.data(withJSONObject: envelope)
 
-        let rawReply: Data = try await withCheckedThrowingContinuation { continuation in
-            self.lock.lock()
-            self.pendingWaiters[reqId] = { continuation.resume(with: $0) }
-            self.lock.unlock()
+        let rawReply: Data = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let workItem = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    let timedOut = self.lock.withLock {
+                        self.pendingWaiters.removeValue(forKey: reqId)
+                    }
+                    if let timedOut {
+                        self.sendNotification(method: "$/cancel", params: ["id": reqId])
+                        timedOut.complete(.failure(ConcordCoreError.timeout(method: method)))
+                    }
+                }
 
-            let sent = payload.withUnsafeBytes { rawBuf -> Int32 in
-                let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress
-                return concord_send(sid, ptr, payload.count)
+                self.lock.withLock {
+                    self.pendingWaiters[reqId] = PendingWaiter(
+                        complete: { continuation.resume(with: $0) },
+                        timeoutWorkItem: workItem
+                    )
+                }
+
+                let sent = payload.withUnsafeBytes { rawBuf -> Int32 in
+                    let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress
+                    return concord_send(sid, ptr, payload.count)
+                }
+                if sent == 0 {
+                    let failed = self.lock.withLock {
+                        self.pendingWaiters.removeValue(forKey: reqId)
+                    }
+                    failed?.timeoutWorkItem.cancel()
+                    failed?.complete(.failure(ConcordCoreError.sendFailed(method: method)))
+                    return
+                }
+
+                DispatchQueue.global(qos: .utility).asyncAfter(
+                    deadline: .now() + max(1.0, timeoutSeconds),
+                    execute: workItem
+                )
             }
-            if sent == 0 {
-                self.lock.lock()
-                let waiter = self.pendingWaiters.removeValue(forKey: reqId)
-                self.lock.unlock()
-                waiter?(.failure(ConcordCoreError.sendFailed(method: method)))
+        } onCancel: { [weak self] in
+            guard let self else { return }
+            let cancelled = self.lock.withLock {
+                self.pendingWaiters.removeValue(forKey: reqId)
+            }
+            if let cancelled {
+                cancelled.timeoutWorkItem.cancel()
+                self.sendNotification(method: "$/cancel", params: ["id": reqId])
+                cancelled.complete(.failure(CancellationError()))
             }
         }
 
@@ -342,17 +481,45 @@ final class ConcordCoreSession {
             snapshotData = try? JSONSerialization.data(withJSONObject: snapObj)
         }
 
-        lock.lock()
-        streamHandlers[subId] = onBatch
-        lock.unlock()
+        // Apply initial snapshot BEFORE replaying any early deltas or activating live batches!
+        if let snapshotData {
+            onSnapshot?(snapshotData)
+        }
+
+        let drainedEarly: (batches: [[Data]], resynced: Bool)? = lock.withLock {
+            let early = earlyEventBuffer.removeValue(forKey: subId)
+            if early?.resynced != true {
+                streamHandlers[subId] = onBatch
+                if let onResync {
+                    streamResyncHandlers[subId] = onResync
+                }
+            }
+            return early.map { ($0.batches, $0.resynced) }
+        }
+
+        if let drainedEarly {
+            for batch in drainedEarly.batches {
+                if !batch.isEmpty {
+                    onBatch(batch)
+                }
+                if !drainedEarly.resynced {
+                    sendNotification(method: "$/credit", params: ["sub": subId, "n": 1])
+                }
+            }
+            if drainedEarly.resynced {
+                onResync?()
+            }
+        }
 
         return StreamSubscription(requestId: reqId, subId: subId, snapshotData: snapshotData)
     }
 
     func unsubscribeStream(_ sub: StreamSubscription) {
-        lock.lock()
-        streamHandlers.removeValue(forKey: sub.subId)
-        lock.unlock()
+        lock.withLock {
+            _ = streamHandlers.removeValue(forKey: sub.subId)
+            _ = streamResyncHandlers.removeValue(forKey: sub.subId)
+            _ = earlyEventBuffer.removeValue(forKey: sub.subId)
+        }
         sendNotification(method: "$/cancel", params: ["id": sub.requestId])
     }
 
@@ -427,9 +594,17 @@ final class ConcordCoreSession {
         )
     }
 
-    // MARK: - Incoming Dispatch
+    // MARK: - Incoming Dispatch (on Dedicated Serial `receiveQueue` with `autoreleasepool`)
 
-    fileprivate func handleIncomingMessage(_ data: Data) {
+    fileprivate func enqueueIncomingMessage(_ data: Data) {
+        receiveQueue.async { [weak self] in
+            autoreleasepool {
+                self?.handleIncomingMessage(data)
+            }
+        }
+    }
+
+    private func handleIncomingMessage(_ data: Data) {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return
         }
@@ -438,22 +613,56 @@ final class ConcordCoreSession {
            let params = root["params"] as? [String: Any],
            let subNum = params["sub"] as? NSNumber {
             let subId = subNum.uint64Value
-            lock.lock()
-            let handler = streamHandlers[subId]
-            lock.unlock()
+            let isResync = (params["resync"] as? Bool) == true
 
-            guard let handler else { return }
             var encodedEvents: [Data] = []
             if let eventsArray = params["data"] as? [Any] {
+                encodedEvents.reserveCapacity(eventsArray.count)
                 for item in eventsArray {
                     if let itemData = try? JSONSerialization.data(withJSONObject: item) {
                         encodedEvents.append(itemData)
                     }
                 }
             }
-            sendNotification(method: "$/credit", params: ["sub": subId, "n": 1])
+
+            let (handler, resyncHandler): (([Data]) -> Void, (() -> Void)?)? = lock.withLock {
+                if isResync {
+                    let h = streamHandlers.removeValue(forKey: subId)
+                    let rh = streamResyncHandlers.removeValue(forKey: subId)
+                    if let h {
+                        return (h, rh)
+                    }
+                    // arrived before subscribeStream registered subId
+                    var entry = earlyEventBuffer[subId] ?? (Date(), [], false)
+                    entry.resynced = true
+                    earlyEventBuffer[subId] = entry
+                    return nil
+                }
+
+                if let h = streamHandlers[subId] {
+                    return (h, nil)
+                }
+
+                // Buffer early events arriving in the micro-window before `subscribeStream` registers `subId`.
+                let now = Date()
+                earlyEventBuffer = earlyEventBuffer.filter { now.timeIntervalSince($0.value.timestamp) < 10.0 }
+                var entry = earlyEventBuffer[subId] ?? (now, [], false)
+                if entry.batches.count < 16 {
+                    entry.batches.append(encodedEvents)
+                }
+                earlyEventBuffer[subId] = entry
+                return nil
+            }
+
+            guard let (activeHandler, activeResync) = handler else { return }
             if !encodedEvents.isEmpty {
-                handler(encodedEvents)
+                activeHandler(encodedEvents)
+            }
+            if isResync {
+                activeResync?()
+            } else {
+                // Send flow-control credit AFTER batch processing finishes to preserve backpressure.
+                sendNotification(method: "$/credit", params: ["sub": subId, "n": 1])
             }
             return
         }
@@ -461,46 +670,45 @@ final class ConcordCoreSession {
         guard let idNum = root["id"] as? NSNumber else { return }
         let reqId = idNum.int64Value
 
-        lock.lock()
-        let waiter = pendingWaiters.removeValue(forKey: reqId)
-        lock.unlock()
+        let waiter = lock.withLock {
+            pendingWaiters.removeValue(forKey: reqId)
+        }
         guard let waiter else { return }
+        waiter.timeoutWorkItem.cancel()
 
         if let errObj = root["error"] as? [String: Any] {
             let code = (errObj["code"] as? NSNumber)?.intValue ?? -1
             let msg = (errObj["message"] as? String) ?? "未知内核错误"
-            waiter(.failure(ConcordCoreError.rpcError(code: code, message: msg)))
+            waiter.complete(.failure(ConcordCoreError.rpcError(code: code, message: msg)))
             return
         }
 
         if let resultObj = root["result"] {
             if resultObj is NSNull {
-                waiter(.success(Data("null".utf8)))
+                waiter.complete(.success(Data("null".utf8)))
             } else if let resultData = try? JSONSerialization.data(withJSONObject: resultObj) {
-                waiter(.success(resultData))
+                waiter.complete(.success(resultData))
             } else {
-                waiter(.failure(ConcordCoreError.invalidResponse(method: "id=\(reqId)")))
+                waiter.complete(.failure(ConcordCoreError.invalidResponse(method: "id=\(reqId)")))
             }
         } else {
-            waiter(.success(Data("{}".utf8)))
+            waiter.complete(.success(Data("{}".utf8)))
         }
     }
 
     private func allocateRequest() throws -> (UInt64, Int64) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard sessionId != 0 else {
-            throw ConcordCoreError.sessionOpenFailed
+        try lock.withLock {
+            guard sessionId != 0 else {
+                throw ConcordCoreError.sessionOpenFailed
+            }
+            let reqId = nextRequestId
+            nextRequestId += 1
+            return (sessionId, reqId)
         }
-        let reqId = nextRequestId
-        nextRequestId += 1
-        return (sessionId, reqId)
     }
 
     private func sendNotification(method: String, params: [String: Any]) {
-        lock.lock()
-        let sid = sessionId
-        lock.unlock()
+        let sid = lock.withLock { sessionId }
         guard sid != 0 else { return }
         let envelope: [String: Any] = [
             "jsonrpc": "2.0",

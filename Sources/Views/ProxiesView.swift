@@ -1,11 +1,10 @@
 import SwiftUI
 import UIKit
 
-/// Surge 6.11 `SGUProxySelectViewController` Policy Tab:
-/// - Top horizontal group category filter strip (`全部策略组` + individual group pills)
-/// - 3 Surge Display Modes: `双列卡片` (`SGUProxySelectCardViewTile`), `大尺寸卡片` (`SGUProxySelectCardCellView`), `列表视图` (`SGUProxySelectTableCell`)
-/// - Collapsible group headers (`SGUProxySelectHeaderView`) with per-group latency benchmark & `测试全部`
-/// - Regional flag badges, color-coded latency boxes (`delayBox`), and Surge long-press `contextMenu`
+/// Policy Tab (`策略`):
+/// - Supports BOTH live connected policy switching/benchmarking AND offline policy preview & pre-selection!
+/// - Top horizontal group category filter strip + 3 Display Modes (`双列卡片`, `大尺寸卡片`, `列表视图`)
+/// - Bounded-concurrency latency benchmarks, regional flag badges, and long-press `contextMenu`
 struct ProxiesView: View {
     @EnvironmentObject private var store: ConcordStore
     @State private var selectedGroupFilter: String = "__all__"
@@ -13,8 +12,12 @@ struct ProxiesView: View {
     @State private var showHiddenGroups: Bool = false
     @State private var searchText: String = ""
 
+    private var effectiveProxyGroups: ConcordProxyGroups? {
+        store.isConnected ? store.proxyGroups : store.offlinePreviewGroups
+    }
+
     private var visibleGroups: [ConcordGroupInfo] {
-        guard let pg = store.proxyGroups else { return [] }
+        guard let pg = effectiveProxyGroups else { return [] }
         let byName = Dictionary(uniqueKeysWithValues: pg.groups.map { ($0.name, $0) })
         var ordered: [ConcordGroupInfo] = pg.order.compactMap { byName[$0] }
         for g in pg.groups where !ordered.contains(where: { $0.name == g.name }) {
@@ -33,7 +36,7 @@ struct ProxiesView: View {
 
     private var nodeTypeMap: [String: String] {
         var map: [String: String] = [:]
-        if let pg = store.proxyGroups {
+        if let pg = effectiveProxyGroups {
             for n in pg.nodes {
                 map[n.name] = n.type
             }
@@ -47,33 +50,49 @@ struct ProxiesView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if !store.isConnected {
-                    ContentUnavailableView {
-                        Label("隧道尚未运行", systemImage: "point.3.connected.trianglepath.dotted")
-                    } description: {
-                        Text("启动 Concord 后即可切换策略组节点、并发测试延迟与更新外部节点集。")
-                    } actions: {
-                        Button("立即启动隧道") {
-                            Task { await store.startTunnel() }
+                if visibleGroups.isEmpty {
+                    if !store.isConnected {
+                        ContentUnavailableView {
+                            Label("VPN 尚未运行", systemImage: "point.3.filled.connected.trianglepath.dotted")
+                        } description: {
+                            Text("启动 VPN 后即可切换策略组节点、并发测试延迟与更新外部资源集。")
+                        } actions: {
+                            Button {
+                                Task { await store.startTunnel() }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if store.isBusy || store.isTransitioning {
+                                        ProgressView().controlSize(.small)
+                                        Text(store.statusTitle)
+                                    } else {
+                                        Text("立即启动 VPN")
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(store.isBusy || store.isTransitioning)
                         }
-                        .buttonStyle(.borderedProminent)
+                    } else {
+                        ContentUnavailableView(
+                            "当前配置中没有策略组",
+                            systemImage: "tray",
+                            description: Text("请检查订阅配置文件，或在右上角菜单开启「显示隐藏策略组」。")
+                        )
                     }
-                } else if visibleGroups.isEmpty {
-                    ContentUnavailableView(
-                        "当前配置中没有策略组",
-                        systemImage: "tray",
-                        description: Text("请检查订阅配置文件，或在右上角菜单开启「显示隐藏策略组」。")
-                    )
                 } else {
                     ScrollView {
                         VStack(spacing: 16) {
+                            if !store.isConnected {
+                                offlinePreviewBanner
+                            }
+
                             categoryPillBar
 
                             ForEach(displayedGroups) { group in
                                 policyGroupSection(group)
                             }
 
-                            if !store.providers.isEmpty {
+                            if store.isConnected && !store.providers.isEmpty {
                                 providersSection
                             }
                         }
@@ -88,26 +107,26 @@ struct ProxiesView: View {
             .navigationTitle("策略组")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if store.isConnected {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Menu {
-                            Picker("视图样式", selection: Binding(
-                                get: { store.homeSettings.policyDisplayMode },
-                                set: { mode in
-                                    store.homeSettings.policyDisplayMode = mode
-                                    store.saveState()
-                                }
-                            )) {
-                                ForEach(PolicyDisplayMode.allCases) { mode in
-                                    Label(mode.title, systemImage: mode.iconName).tag(mode)
-                                }
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        Picker("视图样式", selection: Binding(
+                            get: { store.homeSettings.policyDisplayMode },
+                            set: { mode in
+                                store.homeSettings.policyDisplayMode = mode
+                                store.saveState()
                             }
-                        } label: {
-                            Image(systemName: store.homeSettings.policyDisplayMode.iconName)
+                        )) {
+                            ForEach(PolicyDisplayMode.allCases) { mode in
+                                Label(mode.title, systemImage: mode.iconName).tag(mode)
+                            }
                         }
-                        .accessibilityLabel("切换策略视图样式")
+                    } label: {
+                        Image(systemName: store.homeSettings.policyDisplayMode.iconName)
                     }
+                    .accessibilityLabel("切换策略视图样式")
+                }
 
+                if store.isConnected {
                     ToolbarItem(placement: .topBarTrailing) {
                         HStack(spacing: 12) {
                             if store.isTestingAllGroups {
@@ -127,6 +146,7 @@ struct ProxiesView: View {
                                 } label: {
                                     Label("测试全部策略延迟", systemImage: "bolt.horizontal.fill")
                                 }
+                                .disabled(store.isTestingAllGroups)
 
                                 Button {
                                     Task {
@@ -170,7 +190,47 @@ struct ProxiesView: View {
         }
     }
 
-    // MARK: - Surge 6 Top Category Pill Strip (`SGUProxySelectCategoryScrollView`)
+    private var offlinePreviewBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "eye.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.blue)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("离线策略预览")
+                    .font(.subheadline.weight(.semibold))
+                Text("当前可浏览节点并预先指定出站策略，启动 VPN 后自动生效并可测速。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                Task { await store.startTunnel() }
+            } label: {
+                HStack(spacing: 4) {
+                    if store.isBusy || store.isTransitioning {
+                        ProgressView().controlSize(.mini)
+                        Text(store.statusTitle)
+                    } else {
+                        Text("启动")
+                    }
+                }
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.accentColor, in: Capsule())
+                .foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+            .disabled(store.isBusy || store.isTransitioning)
+        }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    // MARK: - Top Category Pill Strip
 
     private var categoryPillBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -209,18 +269,20 @@ struct ProxiesView: View {
                         .lineLimit(1)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 8)
+            .frame(minHeight: 36)
             .background(
                 isSelected ? Color.accentColor : Color(.secondarySystemGroupedBackground),
                 in: Capsule()
             )
             .foregroundStyle(isSelected ? Color.white : Color.primary)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - Group Section (`SGUProxySelectHeaderView` + Cards / Table)
+    // MARK: - Group Section
 
     @ViewBuilder
     private func policyGroupSection(_ group: ConcordGroupInfo) -> some View {
@@ -230,7 +292,6 @@ struct ProxiesView: View {
 
         if !members.isEmpty || searchText.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
-                // Header
                 HStack(spacing: 8) {
                     Button {
                         withAnimation(.snappy(duration: 0.2)) {
@@ -243,23 +304,25 @@ struct ProxiesView: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                                .font(.system(size: 11, weight: .bold))
+                                .font(.caption2.weight(.bold))
                                 .foregroundStyle(.secondary)
                             Text(group.name)
                                 .font(.headline)
                                 .foregroundStyle(.primary)
                             Text(groupTypeDisplay(group.type))
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .font(.caption2.monospaced().weight(.bold))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(Color(.tertiarySystemFill), in: Capsule())
                                 .foregroundStyle(.secondary)
                             if let fixed = group.fixed, !fixed.isEmpty {
                                 Label("已锁定", systemImage: "pin.fill")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.caption2.weight(.semibold))
                                     .foregroundStyle(.orange)
                             }
                         }
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
 
@@ -272,21 +335,26 @@ struct ProxiesView: View {
                             .lineLimit(1)
                     }
 
-                    if store.testingGroupNames.contains(group.name) {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Button {
-                            Task { await store.testGroupDelays(group: group) }
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "bolt.horizontal.fill")
-                                Text("测试延迟")
+                    if store.isConnected {
+                        if store.testingGroupNames.contains(group.name) {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Button {
+                                Task { await store.testGroupDelays(group: group) }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "bolt.horizontal.fill")
+                                    Text("测试延迟")
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.vertical, 6)
+                                .padding(.horizontal, 6)
+                                .contentShape(Rectangle())
                             }
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("测试 \(group.name) 延迟")
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("测试 \(group.name) 延迟")
                     }
                 }
 
@@ -323,7 +391,7 @@ struct ProxiesView: View {
         }
     }
 
-    // Mode 1: Surge Compact 2-Column Tile (`SGUProxySelectCardViewTile`)
+    // Mode 1: Compact 2-Column Tile
     private func surgeCompactTile(member: String, group: ConcordGroupInfo, isSelectable: Bool) -> some View {
         let isCurrent = (group.now == member)
         let proto = nodeTypeMap[member]?.uppercased() ?? "POLICY"
@@ -350,7 +418,7 @@ struct ProxiesView: View {
 
                 HStack(alignment: .center) {
                     Text(proto)
-                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .font(.caption2.monospaced().weight(.semibold))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer()
@@ -358,7 +426,7 @@ struct ProxiesView: View {
                 }
             }
             .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 72, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
             .background {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(isCurrent ? Color.accentColor.opacity(0.09) : Color(.secondarySystemGroupedBackground))
@@ -374,7 +442,7 @@ struct ProxiesView: View {
         }
     }
 
-    // Mode 2: Surge Full-Size Card (`SGUProxySelectCardCellView`)
+    // Mode 2: Full-Size Card
     private func surgeFullCardRow(member: String, group: ConcordGroupInfo, isSelectable: Bool) -> some View {
         let isCurrent = (group.now == member)
         let proto = nodeTypeMap[member]?.uppercased() ?? "POLICY"
@@ -394,7 +462,7 @@ struct ProxiesView: View {
                         .font(.subheadline.weight(isCurrent ? .bold : .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Text("\(proto)\(isCurrent ? " · 当前生效策略" : "")")
+                    Text("\(proto)\(isCurrent ? " · 当前选中策略" : "")")
                         .font(.caption2.monospaced())
                         .foregroundStyle(isCurrent ? Color.accentColor : .secondary)
                 }
@@ -419,7 +487,7 @@ struct ProxiesView: View {
         }
     }
 
-    // Mode 3: Surge Table Row (`SGUProxySelectTableCell`)
+    // Mode 3: Table Row
     private func surgeTableRow(member: String, group: ConcordGroupInfo, isSelectable: Bool) -> some View {
         let isCurrent = (group.now == member)
         let proto = nodeTypeMap[member]?.uppercased() ?? "POLICY"
@@ -445,7 +513,7 @@ struct ProxiesView: View {
                 Spacer()
 
                 Text(proto)
-                    .font(.system(size: 10, design: .monospaced))
+                    .font(.caption2.monospaced())
                     .foregroundStyle(.tertiary)
 
                 delayBoxView(for: member)
@@ -466,7 +534,7 @@ struct ProxiesView: View {
             Button {
                 Task { await store.selectProxy(group: group.name, proxy: member) }
             } label: {
-                Label("选用此策略", systemImage: "checkmark.circle")
+                Label(store.isConnected ? "选用此策略" : "预选此策略", systemImage: "checkmark.circle")
             }
         }
 
@@ -478,16 +546,18 @@ struct ProxiesView: View {
             }
         }
 
-        Button {
-            Task { await store.testSingleProxyDelay(proxyName: member, testURL: group.testUrl) }
-        } label: {
-            Label("单独测试延迟", systemImage: "bolt.fill")
-        }
+        if store.isConnected {
+            Button {
+                Task { await store.testSingleProxyDelay(proxyName: member, testURL: group.testUrl) }
+            } label: {
+                Label("单独测试延迟", systemImage: "bolt.fill")
+            }
 
-        Button {
-            Task { await store.probeOutboundIP(proxyName: member) }
-        } label: {
-            Label("探测该策略出口公网 IP", systemImage: "globe.asia.australia")
+            Button {
+                Task { await store.probeOutboundIP(proxyName: member) }
+            } label: {
+                Label("探测该策略出口公网 IP", systemImage: "globe.asia.australia")
+            }
         }
 
         Button {
@@ -503,16 +573,16 @@ struct ProxiesView: View {
         gen.selectionChanged()
         if isSelectable {
             Task { await store.selectProxy(group: group.name, proxy: member) }
-        } else {
+        } else if store.isConnected {
             Task { await store.testSingleProxyDelay(proxyName: member, testURL: group.testUrl) }
         }
     }
 
-    // MARK: - External Resources (`Proxy Providers`)
+    // MARK: - External Resources (`Providers`)
 
     private var providersSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("外部资源 (Proxy Providers · \(store.providers.count))")
+            Text("外部资源 (\(store.providers.count))")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
@@ -521,7 +591,7 @@ struct ProxiesView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(provider.name)
                             .font(.subheadline.weight(.medium))
-                        Text("\(provider.vehicleType ?? provider.type ?? "HTTP") · \(provider.count ?? 0) 节点")
+                        Text("\((provider.vehicleType ?? provider.type ?? "HTTP").uppercased()) · \(provider.count ?? 0) \(provider.itemUnitLabel)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -568,14 +638,14 @@ struct ProxiesView: View {
             if val > 0 {
                 let tint: Color = val < 180 ? .green : (val < 450 ? .orange : .red)
                 Text("\(val) ms")
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .font(.caption2.monospacedDigit().weight(.bold))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                     .foregroundStyle(tint)
             } else {
                 Text(val == -1 ? "超时" : "失败")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.caption2.weight(.semibold))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Color.red.opacity(0.13), in: RoundedRectangle(cornerRadius: 5, style: .continuous))

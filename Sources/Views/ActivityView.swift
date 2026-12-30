@@ -1,10 +1,9 @@
 import SwiftUI
 import UIKit
 
-/// Surge 6.11 `SGUUtilitiesRootViewController` ("工具" / Utilities Tab):
-/// Organizes real-time inspection and diagnostic utilities into Surge's exact sections:
-/// - 当前会话: 最近的请求 (HTTP 抓包 + HAR 导出) · 活动连接 · 流量与内核内存统计 · 日志
-/// - 诊断与规则检索: 网络诊断 · DNS 查询与缓存 · 生效规则表 · 外部资源
+/// Utilities Tab (`工具`):
+/// - 当前会话: 最近的请求 (HTTP 捕获 + HAR 1.2 导出) · 活动连接 · 流量与内存统计 · 日志
+/// - 其他工具: 网络诊断 · DNS 查询 · 生效规则表 · 外部资源
 struct ActivityView: View {
     @EnvironmentObject private var store: ConcordStore
 
@@ -14,9 +13,9 @@ struct ActivityView: View {
                 Section("当前会话") {
                     NavigationLink(value: UtilitiesRoute.requests) {
                         utilityRow(
-                            title: "最近的请求 (HTTP 捕获)",
+                            title: "最近的请求",
                             subtitle: store.mitmSettings.enableCapture
-                                ? "已缓存 \(store.mitmCaptureAnswer?.held ?? 0) 条 HTTP/HTTPS 报文 · 支持 HAR 与 cURL"
+                                ? "已缓存 \(store.mitmCaptureAnswer?.held ?? 0) 条 HTTP/HTTPS 报文 · 支持 HAR 1.2 与 cURL"
                                 : "按需开启 HTTP 解密捕获",
                             icon: "waveform.badge.magnifyingglass",
                             tint: .purple
@@ -28,7 +27,7 @@ struct ActivityView: View {
                             title: "活动连接",
                             subtitle: store.isConnected
                                 ? "当前 \(store.runtimeSnapshot?.openConnectionCount ?? 0) 条并发 TCP/UDP 会话"
-                                : "隧道未运行",
+                                : "VPN 未运行",
                             icon: "arrow.left.arrow.right.circle.fill",
                             tint: .blue
                         )
@@ -37,7 +36,7 @@ struct ActivityView: View {
                     NavigationLink(value: UtilitiesRoute.memoryStats) {
                         let mem = store.runtimeSnapshot?.memoryFootprintMB ?? 0
                         utilityRow(
-                            title: "流量与内核内存统计",
+                            title: "流量与内存统计",
                             subtitle: store.isConnected
                                 ? String(format: "物理内存 %.2f / 50.0 MB · 组件级内存拆解", mem)
                                 : "查看规则表、DNS、脚本与 Go 堆内存预算",
@@ -70,8 +69,8 @@ struct ActivityView: View {
 
                     NavigationLink(value: UtilitiesRoute.dnsLookup) {
                         utilityRow(
-                            title: "DNS 查询与缓存",
-                            subtitle: "通过内置 DNS 引擎解析 A / AAAA / HTTPS / TXT 并管理 Fake-IP",
+                            title: "DNS 查询",
+                            subtitle: "通过内置 DNS 引擎解析 A / AAAA / HTTPS / MX / TXT 并管理 Fake-IP",
                             icon: "magnifyingglass.circle.fill",
                             tint: .cyan
                         )
@@ -79,7 +78,7 @@ struct ActivityView: View {
 
                     NavigationLink(value: UtilitiesRoute.rules) {
                         utilityRow(
-                            title: "规则与匹配顺序",
+                            title: "生效规则表",
                             subtitle: store.effectiveRules.isEmpty
                                 ? "浏览当前生效的全部分流规则与模块注入规则"
                                 : "当前共 \(store.effectiveRules.count) 条生效规则",
@@ -91,8 +90,8 @@ struct ActivityView: View {
                     if !store.providers.isEmpty {
                         NavigationLink(value: UtilitiesRoute.providers) {
                             utilityRow(
-                                title: "外部资源 (Proxy Providers)",
-                                subtitle: "共 \(store.providers.count) 个外部代理节点集",
+                                title: "外部资源",
+                                subtitle: "共 \(store.providers.count) 个外部代理/规则集合",
                                 icon: "externaldrive.fill.badge.icloud",
                                 tint: .pink
                             )
@@ -101,7 +100,7 @@ struct ActivityView: View {
                 } header: {
                     Text("其他工具")
                 } footer: {
-                    Text("网络诊断工具可以助你快速定位分流、DNS 解析或代理出口问题。")
+                    Text("网络诊断工具可助你快速定位分流、DNS 解析或代理出口问题。")
                 }
             }
             .navigationTitle("工具")
@@ -149,7 +148,7 @@ struct ActivityView: View {
     }
 }
 
-// MARK: - 1. Surge 6 `SGURequestListViewController`: Recent Requests / HTTP Capture + HAR Export
+// MARK: - 1. Recent Requests / HTTP Capture + HAR 1.2 Export
 
 struct RecentRequestsInspectorView: View {
     @EnvironmentObject private var store: ConcordStore
@@ -188,12 +187,22 @@ struct RecentRequestsInspectorView: View {
     var body: some View {
         Group {
             if !store.isConnected {
-                ContentUnavailableView("隧道未运行", systemImage: "waveform.slash", description: Text("启动 Concord 后即可捕获和查看 HTTP/HTTPS 请求。"))
+                ContentUnavailableView {
+                    Label("VPN 未运行", systemImage: "waveform.slash")
+                } description: {
+                    Text("启动 VPN 后即可捕获和查看 HTTP/HTTPS 请求。")
+                } actions: {
+                    Button("立即启动 VPN") {
+                        Task { await store.startTunnel() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(store.isBusy || store.isTransitioning)
+                }
             } else if !store.mitmSettings.enableCapture {
                 ContentUnavailableView {
                     Label("HTTP 捕获未开启", systemImage: "record.circle")
                 } description: {
-                    Text("为控制 PacketTunnel 50 MB 内存水位，HTTP 内容捕获默认按需开启。")
+                    Text("为控制隧道扩展 50 MB 内存水位，HTTP 内容捕获默认按需开启。")
                 } actions: {
                     Button("立即开启 HTTP 捕获与 MitM") {
                         store.mitmSettings.enableCapture = true
@@ -226,8 +235,15 @@ struct RecentRequestsInspectorView: View {
                                     Button {
                                         selectedExchange = ex
                                     } label: {
-                                        requestCell(ex)
+                                        HStack(spacing: 8) {
+                                            requestCell(ex)
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        .contentShape(Rectangle())
                                     }
+                                    .buttonStyle(.plain)
                                 }
                             }
                         }
@@ -243,6 +259,11 @@ struct RecentRequestsInspectorView: View {
         .searchable(text: $searchText, prompt: "搜索 URL、主机名或方法")
         .onSubmit(of: .search) {
             Task { await store.refreshMitmCaptures(searchText: searchText) }
+        }
+        .onChange(of: searchText) { _, newValue in
+            if newValue.isEmpty && store.isConnected && store.mitmSettings.enableCapture {
+                Task { await store.refreshMitmCaptures(searchText: "") }
+            }
         }
         .toolbar {
             if store.isConnected && store.mitmSettings.enableCapture {
@@ -267,19 +288,20 @@ struct RecentRequestsInspectorView: View {
                             Divider()
 
                             Button {
+                                let snapshotExchanges = filteredExchanges
                                 Task {
                                     isExportingHAR = true
                                     defer { isExportingHAR = false }
                                     do {
-                                        exportedHARURL = try await store.exportCapturesHARFileURL()
+                                        exportedHARURL = try await store.exportCapturesHARFileURL(exchanges: snapshotExchanges)
                                     } catch {
                                         store.errorMessage = "导出 HAR 失败：\(error.localizedDescription)"
                                     }
                                 }
                             } label: {
-                                Label("导出为标准 HAR 文件…", systemImage: "square.and.arrow.up")
+                                Label("导出当前筛选为 HAR 1.2 文件…", systemImage: "square.and.arrow.up")
                             }
-                            .disabled(isExportingHAR || (store.mitmCaptureAnswer?.exchanges.isEmpty ?? true))
+                            .disabled(isExportingHAR || filteredExchanges.isEmpty)
                         } label: {
                             Image(systemName: "ellipsis.circle")
                         }
@@ -328,8 +350,9 @@ struct RecentRequestsInspectorView: View {
         } label: {
             Text(title)
                 .font(.caption.weight(.semibold))
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .frame(minHeight: 34)
                 .background(active ? Color.accentColor : Color(.secondarySystemGroupedBackground), in: Capsule())
                 .foregroundStyle(active ? .white : .primary)
         }
@@ -340,7 +363,7 @@ struct RecentRequestsInspectorView: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Text(ex.method)
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .font(.caption2.monospaced().weight(.bold))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(methodTint(ex.method).opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
@@ -350,7 +373,7 @@ struct RecentRequestsInspectorView: View {
 
                 if ex.rewritten == true {
                     Text("已改写")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.purple.opacity(0.15), in: Capsule())
@@ -405,32 +428,45 @@ struct ActivityShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
-// MARK: - 2. Active TCP/UDP Connections (`Active Connections`)
+// MARK: - 2. Active TCP/UDP Connections (with Local Snapshot Freeze so Global Sparklines Keep Running!)
 
 struct ActiveConnectionsToolView: View {
     @EnvironmentObject private var store: ConcordStore
     @State private var filterText = ""
     @State private var hideApple = false
+    @State private var frozenSnapshot: [ConcordConnectionItem]?
+
+    private var sourceConnections: [ConcordConnectionItem] {
+        frozenSnapshot ?? (store.runtimeSnapshot?.activeConnections ?? [])
+    }
 
     private var filteredConnections: [ConcordConnectionItem] {
-        let all = store.runtimeSnapshot?.activeConnections ?? []
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return all.filter { item in
+        return sourceConnections.filter { item in
             if hideApple && item.isAppleDomain { return false }
-            guard !q.isEmpty else { return true }
-            return item.displayTarget.localizedCaseInsensitiveContains(q)
-                || item.rule.localizedCaseInsensitiveContains(q)
-                || item.chains.joined(separator: " ").localizedCaseInsensitiveContains(q)
+            return item.matchesSearchQuery(q)
         }
     }
 
     var body: some View {
         Group {
             if !store.isConnected {
-                ContentUnavailableView("隧道未运行", systemImage: "network.slash")
+                ContentUnavailableView {
+                    Label("VPN 未运行", systemImage: "network.slash")
+                } description: {
+                    Text("启动 VPN 后可实时查看并发 TCP/UDP 连接、命中规则与出站链路。")
+                } actions: {
+                    Button("立即启动 VPN") {
+                        Task { await store.startTunnel() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(store.isBusy || store.isTransitioning)
+                }
             } else {
                 List {
-                    Section("活动连接 (显示 \(filteredConnections.count) / 总并发 \(store.runtimeSnapshot?.openConnectionCount ?? 0))") {
+                    Section(
+                        "\(frozenSnapshot != nil ? "已冻结列表" : "活动连接") (显示 \(filteredConnections.count) / 总并发 \(store.runtimeSnapshot?.openConnectionCount ?? 0))"
+                    ) {
                         if filteredConnections.isEmpty {
                             Text("当前没有匹配的活动连接")
                                 .font(.footnote)
@@ -440,7 +476,7 @@ struct ActiveConnectionsToolView: View {
                                 VStack(alignment: .leading, spacing: 5) {
                                     HStack {
                                         Text(conn.network.uppercased())
-                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                            .font(.caption2.monospaced().weight(.bold))
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
                                             .background((conn.network.lowercased() == "udp" ? Color.orange : Color.blue).opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
@@ -474,7 +510,12 @@ struct ActiveConnectionsToolView: View {
                                 .padding(.vertical, 2)
                                 .swipeActions(edge: .trailing) {
                                     Button("断开", role: .destructive) {
-                                        Task { await store.closeConnection(id: conn.id) }
+                                        Task {
+                                            await store.closeConnection(id: conn.id)
+                                            if frozenSnapshot != nil {
+                                                frozenSnapshot?.removeAll { $0.id == conn.id }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -485,23 +526,30 @@ struct ActiveConnectionsToolView: View {
         }
         .navigationTitle("活动连接")
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $filterText, prompt: "筛选主机名、规则或策略链")
+        .searchable(text: $filterText, prompt: "筛选主机名、IP、规则或策略链")
         .toolbar {
             if store.isConnected {
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 12) {
                         Button {
-                            store.isRequestsFrozen.toggle()
+                            if frozenSnapshot != nil {
+                                frozenSnapshot = nil
+                            } else {
+                                frozenSnapshot = store.runtimeSnapshot?.activeConnections ?? []
+                            }
                         } label: {
-                            Image(systemName: store.isRequestsFrozen ? "play.circle.fill" : "pause.circle")
+                            Image(systemName: frozenSnapshot != nil ? "play.circle.fill" : "pause.circle")
                         }
-                        .accessibilityLabel(store.isRequestsFrozen ? "恢复实时刷新" : "冻结列表刷新")
+                        .accessibilityLabel(frozenSnapshot != nil ? "恢复实时刷新" : "冻结当前连接列表")
 
                         Menu {
                             Toggle("隐藏 Apple / iCloud 连接", isOn: $hideApple)
                             Divider()
                             Button(role: .destructive) {
-                                Task { await store.closeAllConnections() }
+                                Task {
+                                    await store.closeAllConnections()
+                                    frozenSnapshot = nil
+                                }
                             } label: {
                                 Label("断开全部活动连接", systemImage: "xmark.circle")
                             }
@@ -511,9 +559,6 @@ struct ActiveConnectionsToolView: View {
                     }
                 }
             }
-        }
-        .onDisappear {
-            store.isRequestsFrozen = false
         }
     }
 }
@@ -528,12 +573,12 @@ struct CoreMemoryBreakdownView: View {
         List {
             if !store.isConnected {
                 Section {
-                    Text("启动 Concord 后可查看 PacketTunnel 扩展进程的组件级物理内存拆解。")
+                    Text("启动 VPN 后可查看隧道扩展进程的组件级物理内存拆解（50 MB 上限）。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
             } else {
-                Section("iOS PacketTunnel 50 MB 预算水位") {
+                Section("iOS 隧道扩展 50 MB 预算水位") {
                     let mem = store.runtimeSnapshot?.memoryFootprintMB ?? 0
                     LabeledContent("系统物理足迹 (phys_footprint)", value: String(format: "%.2f / 50.0 MB", mem))
                         .monospacedDigit()
@@ -597,7 +642,7 @@ struct CoreMemoryBreakdownView: View {
     }
 }
 
-// MARK: - 4. Engine Real-Time Logs (`SGULogsViewController`)
+// MARK: - 4. Engine Real-Time Logs
 
 struct EngineLogsToolView: View {
     @EnvironmentObject private var store: ConcordStore
@@ -608,7 +653,7 @@ struct EngineLogsToolView: View {
         let all = (store.runtimeSnapshot?.recentLogs ?? []).reversed()
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
         return all.filter { entry in
-            let levelOk = (selectedLevel == "all") || (entry.level.lowercased() == selectedLevel)
+            let levelOk = (selectedLevel == "all") || (entry.normalizedLevel == selectedLevel)
             let queryOk = q.isEmpty || entry.text.localizedCaseInsensitiveContains(q)
             return levelOk && queryOk
         }
@@ -618,6 +663,7 @@ struct EngineLogsToolView: View {
         VStack(spacing: 0) {
             Picker("日志级别", selection: $selectedLevel) {
                 Text("全部").tag("all")
+                Text("Debug").tag("debug")
                 Text("Info").tag("info")
                 Text("Warn").tag("warning")
                 Text("Error").tag("error")
@@ -628,7 +674,7 @@ struct EngineLogsToolView: View {
 
             List {
                 if filteredLogs.isEmpty {
-                    Text(store.isConnected ? "暂无匹配的日志记录" : "隧道未运行")
+                    Text(store.isConnected ? "暂无匹配的日志记录" : "VPN 未运行")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 } else {
@@ -636,8 +682,8 @@ struct EngineLogsToolView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
                                 Text(entry.level.uppercased())
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(logColor(entry.level))
+                                    .font(.caption2.monospaced().weight(.bold))
+                                    .foregroundStyle(logColor(entry.normalizedLevel))
                                 Spacer()
                                 if entry.time > 0 {
                                     Text(Date(timeIntervalSince1970: TimeInterval(entry.time) / 1000.0).formatted(date: .omitted, time: .standard))
@@ -682,39 +728,60 @@ struct EngineLogsToolView: View {
         }
     }
 
-    private func logColor(_ level: String) -> Color {
-        switch level.lowercased() {
+    private func logColor(_ normalizedLevel: String) -> Color {
+        switch normalizedLevel {
         case "error": return .red
-        case "warning", "warn": return .orange
+        case "warning": return .orange
         case "debug": return .secondary
         default: return .blue
         }
     }
 }
 
-// MARK: - 5. Surge 6 `SGUNetworkDiagnosticsViewController`
+// MARK: - 5. Network Diagnostics
 
 struct SurgeNetworkDiagnosticsView: View {
     @EnvironmentObject private var store: ConcordStore
 
     var body: some View {
         List {
-            Section {
-                Button {
-                    Task { await store.runNetworkDiagnostics() }
-                } label: {
-                    HStack {
-                        Label(store.isRunningDiagnostics ? "正在执行诊断…" : "开始全面网络诊断", systemImage: "stethoscope")
-                            .fontWeight(.semibold)
-                        Spacer()
-                        if store.isRunningDiagnostics {
-                            ProgressView()
+            if !store.isConnected {
+                Section {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("需先启动 VPN 才能运行网络诊断", systemImage: "info.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        Text("启动 VPN 后，将自动检测扩展 50 MB 物理内存水位、内置加密 DNS 延迟、当前生效出站策略连通性、公网出口 IP 与 Tailscale 状态。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button {
+                            Task { await store.startTunnel() }
+                        } label: {
+                            Text(store.isBusy || store.isTransitioning ? store.statusTitle : "立即启动 VPN")
+                                .fontWeight(.semibold)
+                        }
+                        .disabled(store.isBusy || store.isTransitioning)
+                    }
+                    .padding(.vertical, 4)
+                }
+            } else {
+                Section {
+                    Button {
+                        Task { await store.runNetworkDiagnostics() }
+                    } label: {
+                        HStack {
+                            Label(store.isRunningDiagnostics ? "正在执行诊断…" : "开始全面网络诊断", systemImage: "stethoscope")
+                                .fontWeight(.semibold)
+                            Spacer()
+                            if store.isRunningDiagnostics {
+                                ProgressView()
+                            }
                         }
                     }
+                    .disabled(store.isRunningDiagnostics)
+                } footer: {
+                    Text("依次测试扩展内存水位、内置加密 DNS 解析延迟、当前生效策略（含直连/全局/规则模式）连通性、公网出口 IP 与 Tailscale 状态。")
                 }
-                .disabled(!store.isConnected || store.isRunningDiagnostics)
-            } footer: {
-                Text("此页面显示 Concord 所见的设备当前网络环境，并依次测试扩展内存水位、加密 DNS 解析延迟、当前策略连通性、公网出口 IP 与 Tailscale 状态。")
             }
 
             if !store.diagnosticSteps.isEmpty {
@@ -782,7 +849,7 @@ struct SurgeNetworkDiagnosticsView: View {
     }
 }
 
-// MARK: - 6. DNS Lookup & Fake-IP Tool (`SGUDNSAnswerViewController` equivalent)
+// MARK: - 6. DNS Lookup & Fake-IP Tool
 
 struct DnsLookupToolView: View {
     @EnvironmentObject private var store: ConcordStore
@@ -792,29 +859,99 @@ struct DnsLookupToolView: View {
     @State private var queryLatencyMs: Int?
     @State private var isQuerying = false
 
-    private let recordTypes = ["A", "AAAA", "HTTPS", "CNAME", "TXT"]
+    private let commonTypes = ["A", "AAAA", "HTTPS", "CNAME", "TXT"]
+    private let extraTypes = ["MX", "NS", "SRV", "SVCB", "PTR", "SOA", "CAA"]
 
     var body: some View {
         Form {
+            if !store.isConnected {
+                Section {
+                    HStack(spacing: 10) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(.orange)
+                        Text("需先启动 VPN 隧道才能通过内置加密 DNS 引擎执行实时解析。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("启动") {
+                            Task { await store.startTunnel() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(store.isBusy || store.isTransitioning)
+                    }
+                }
+            }
+
             Section("内置 DNS 引擎实时解析") {
-                TextField("输入要查询的域名", text: $domain)
+                TextField("输入域名（或粘贴 URL 自动提取主机名）", text: $domain)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .submitLabel(.search)
                     .font(.subheadline.monospaced())
-
-                Picker("记录类型", selection: $qtype) {
-                    ForEach(recordTypes, id: \.self) { t in
-                        Text(t).tag(t)
+                    .onSubmit {
+                        if store.isConnected && !isQuerying && !domain.trimmingCharacters(in: .whitespaces).isEmpty {
+                            Task { await runLookup() }
+                        }
                     }
+
+                HStack(spacing: 8) {
+                    Picker("常用记录类型", selection: Binding(
+                        get: { commonTypes.contains(qtype) ? qtype : "A" },
+                        set: { qtype = $0 }
+                    )) {
+                        ForEach(commonTypes, id: \.self) { t in
+                            Text(t).tag(t)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Menu {
+                        Section("常用记录") {
+                            ForEach(commonTypes, id: \.self) { t in
+                                Button {
+                                    qtype = t
+                                } label: {
+                                    HStack {
+                                        Text(t)
+                                        if qtype == t { Image(systemName: "checkmark") }
+                                    }
+                                }
+                            }
+                        }
+                        Section("高级记录") {
+                            ForEach(extraTypes, id: \.self) { t in
+                                Button {
+                                    qtype = t
+                                } label: {
+                                    HStack {
+                                        Text(t)
+                                        if qtype == t { Image(systemName: "checkmark") }
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(extraTypes.contains(qtype) ? qtype : "更多")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                extraTypes.contains(qtype) ? Color.accentColor : Color(.tertiarySystemFill),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(extraTypes.contains(qtype) ? .white : .primary)
+                    }
+                    .buttonStyle(.borderless)
                 }
-                .pickerStyle(.segmented)
 
                 Button {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                     Task { await runLookup() }
                 } label: {
                     HStack {
-                        Label("执行 DNS 查询", systemImage: "magnifyingglass")
+                        Label("执行 DNS 查询 (\(qtype))", systemImage: "magnifyingglass")
                             .fontWeight(.semibold)
                         Spacer()
                         if isQuerying {
@@ -826,34 +963,27 @@ struct DnsLookupToolView: View {
             }
 
             if let res = result {
-                Section("应答记录 (RCODE \(res.rcode)\(queryLatencyMs.map { " · \($0) ms" } ?? ""))") {
+                let flags = [
+                    res.authenticData ? "DNSSEC (AD)" : nil,
+                    res.truncated ? "TC (截断)" : nil
+                ].compactMap { $0 }.joined(separator: " · ")
+
+                Section("应答记录 (\(res.rcodeName)\(queryLatencyMs.map { " · \($0) ms" } ?? "")\(flags.isEmpty ? "" : " · \(flags)"))") {
                     if res.answers.isEmpty {
-                        Text("未返回任何记录")
+                        Text("未返回 Answer 记录")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(res.answers) { rec in
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text(rec.recordTypeName)
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.cyan.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
-                                        .foregroundStyle(.cyan)
-                                    Text(rec.name)
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                    Spacer()
-                                    Text("TTL \(rec.ttl)s")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.tertiary)
-                                }
-                                Text(rec.data)
-                                    .font(.subheadline.monospaced().weight(.medium))
-                                    .textSelection(.enabled)
-                            }
-                            .padding(.vertical, 2)
+                            dnsRecordRow(rec, tint: .cyan)
+                        }
+                    }
+                }
+
+                if !res.authorities.isEmpty {
+                    Section("权威记录 (Authority · \(res.authorities.count))") {
+                        ForEach(res.authorities) { rec in
+                            dnsRecordRow(rec, tint: .indigo)
                         }
                     }
                 }
@@ -869,8 +999,33 @@ struct DnsLookupToolView: View {
                 }
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("DNS 查询")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func dnsRecordRow(_ rec: ConcordDnsRecord, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(rec.recordTypeName)
+                    .font(.caption2.monospaced().weight(.bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
+                    .foregroundStyle(tint)
+                Text(rec.name)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("TTL \(rec.ttl)s")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+            }
+            Text(rec.data)
+                .font(.subheadline.monospaced().weight(.medium))
+                .textSelection(.enabled)
+        }
+        .padding(.vertical, 2)
     }
 
     private func runLookup() async {
@@ -887,7 +1042,7 @@ struct DnsLookupToolView: View {
     }
 }
 
-// MARK: - 7. Effective Rules Browser (`SGUEditRuleListViewController` inspection equivalent)
+// MARK: - 7. Effective Rules Browser
 
 struct RulesBrowserView: View {
     @EnvironmentObject private var store: ConcordStore
@@ -909,7 +1064,17 @@ struct RulesBrowserView: View {
     var body: some View {
         Group {
             if !store.isConnected {
-                ContentUnavailableView("隧道未运行", systemImage: "list.number", description: Text("启动后可检索当前配置与模块合并后的生效规则表。"))
+                ContentUnavailableView {
+                    Label("VPN 未运行", systemImage: "list.number")
+                } description: {
+                    Text("启动 VPN 后可检索当前配置与模块合并后的生效规则表。")
+                } actions: {
+                    Button("立即启动 VPN") {
+                        Task { await store.startTunnel() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(store.isBusy || store.isTransitioning)
+                }
             } else {
                 List {
                     Section("生效规则 (共 \(store.effectiveRules.count) 条，展示前 \(filteredRules.count) 条)") {
@@ -920,7 +1085,7 @@ struct RulesBrowserView: View {
                                         .font(.caption2.monospacedDigit())
                                         .foregroundStyle(.tertiary)
                                     Text(rule.type)
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .font(.caption2.monospaced().weight(.bold))
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
                                         .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
@@ -965,20 +1130,28 @@ struct RulesBrowserView: View {
     }
 }
 
-// MARK: - 8. External Proxy Providers Tool View
+// MARK: - 8. External Providers Tool View
 
 struct ProvidersToolView: View {
     @EnvironmentObject private var store: ConcordStore
 
     var body: some View {
         List {
-            Section("外部节点集 (\(store.providers.count))") {
+            Section("外部资源 (\(store.providers.count))") {
                 ForEach(store.providers) { provider in
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(provider.name)
-                                .font(.subheadline.weight(.semibold))
-                            Text("\(provider.vehicleType ?? "HTTP") · \(provider.count ?? 0) 节点")
+                            HStack(spacing: 6) {
+                                Text(provider.name)
+                                    .font(.subheadline.weight(.semibold))
+                                Text(provider.isRuleProvider ? "RULE" : "PROXY")
+                                    .font(.caption2.monospaced().weight(.bold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color(.tertiarySystemFill), in: Capsule())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text("\((provider.vehicleType ?? "HTTP").uppercased()) · \(provider.count ?? 0) \(provider.itemUnitLabel)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -986,8 +1159,8 @@ struct ProvidersToolView: View {
                         Button("立即更新") {
                             Task { await store.updateProvider(name: provider.name) }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.semibold))
                     }
                 }
             }

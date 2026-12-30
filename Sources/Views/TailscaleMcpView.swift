@@ -6,11 +6,18 @@ import UIKit
 struct TailscaleConfigView: View {
     @EnvironmentObject private var store: ConcordStore
     @State private var newInboundPort: String = ""
-    @State private var isPingingPeer: String?
+    @State private var pingingPeers: Set<String> = []
+    @State private var lastCommittedSettings: ManagedTailscaleSettings?
+    @State private var didInitSnapshot = false
+
+    private var hasUnsavedChanges: Bool {
+        guard didInitSnapshot, let lastCommittedSettings else { return false }
+        return store.tailscaleSettings != lastCommittedSettings
+    }
 
     private var candidateDialerGroups: [String] {
         var names: [String] = []
-        if let pg = store.proxyGroups {
+        if let pg = store.isConnected ? store.proxyGroups : store.offlinePreviewGroups {
             for name in pg.order where !names.contains(name) && name.uppercased() != "TAILSCALE" {
                 names.append(name)
             }
@@ -24,10 +31,28 @@ struct TailscaleConfigView: View {
         return names
     }
 
+    private var exitOptionPeers: [ConcordMeshPeer] {
+        (store.tailscaleStatus?.peers ?? []).filter(\.exitOption)
+    }
+
+    private var sortedPeers: [ConcordMeshPeer] {
+        (store.tailscaleStatus?.peers ?? []).sorted { lhs, rhs in
+            if lhs.online != rhs.online {
+                return lhs.online && !rhs.online
+            }
+            let lName = lhs.name.isEmpty ? lhs.dnsName : lhs.name
+            let rName = rhs.name.isEmpty ? rhs.dnsName : rhs.name
+            return lName.localizedCaseInsensitiveCompare(rName) == .orderedAscending
+        }
+    }
+
     private var resolvedLoginURL: URL? {
         if let raw = store.tailscaleStatus?.login.url ?? store.runtimeSnapshot?.tailscaleBrief?.loginURL,
-           !raw.isEmpty {
-            return URL(string: raw)
+           !raw.isEmpty,
+           let url = URL(string: raw),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "https" || scheme == "http" {
+            return url
         }
         return nil
     }
@@ -39,7 +64,7 @@ struct TailscaleConfigView: View {
                     get: { store.tailscaleSettings.enabled },
                     set: { val in
                         store.tailscaleSettings.enabled = val
-                        Task { await store.hotReloadTunnelIfConnected() }
+                        Task { await commitTailscaleChanges(silent: true) }
                     }
                 ))
 
@@ -75,14 +100,47 @@ struct TailscaleConfigView: View {
                 Toggle("临时节点 (Ephemeral)", isOn: $store.tailscaleSettings.ephemeral)
 
                 LabeledContent("Exit Node（可选）") {
-                    TextField("Peer 名称或 IP", text: $store.tailscaleSettings.exitNode)
-                        .multilineTextAlignment(.trailing)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                    HStack(spacing: 10) {
+                        TextField("Peer 名称或 IP", text: $store.tailscaleSettings.exitNode)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        if !exitOptionPeers.isEmpty || !store.tailscaleSettings.exitNode.isEmpty {
+                            Menu {
+                                Button("不使用 Exit Node") {
+                                    store.tailscaleSettings.exitNode = ""
+                                    Task { await commitTailscaleChanges(silent: false) }
+                                }
+                                if !exitOptionPeers.isEmpty {
+                                    Divider()
+                                    ForEach(exitOptionPeers) { peer in
+                                        let label = peer.name.isEmpty ? (peer.primaryAddress ?? peer.dnsName) : peer.name
+                                        Button {
+                                            store.tailscaleSettings.exitNode = peer.primaryIPv4 ?? label
+                                            Task { await commitTailscaleChanges(silent: false) }
+                                        } label: {
+                                            Text("\(label)\(peer.online ? " (在线)" : " (离线)")")
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "chevron.up.chevron.down.circle.fill")
+                                    .foregroundStyle(Color.accentColor)
+                                    .frame(width: 30, height: 30)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("选择 Exit Node")
+                        }
+                    }
+                }
+
+                if !store.tailscaleSettings.exitNode.trimmingCharacters(in: .whitespaces).isEmpty {
+                    Toggle("使用 Exit Node 时允许局域网直通", isOn: $store.tailscaleSettings.exitNodeAllowLANAccess)
                 }
 
                 LabeledContent("前置拨号代理（可选）") {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 10) {
                         TextField("如 Proxy（直连留空）", text: $store.tailscaleSettings.dialerProxy)
                             .multilineTextAlignment(.trailing)
                             .textInputAutocapitalization(.never)
@@ -90,7 +148,10 @@ struct TailscaleConfigView: View {
 
                         Menu {
                             Button {
-                                Task { await store.applyTailscaleDialerProxy("") }
+                                Task {
+                                    await store.applyTailscaleDialerProxy("")
+                                    lastCommittedSettings = store.tailscaleSettings
+                                }
                             } label: {
                                 HStack {
                                     Text("直连（不走代理）")
@@ -104,7 +165,10 @@ struct TailscaleConfigView: View {
 
                             ForEach(candidateDialerGroups, id: \.self) { groupName in
                                 Button {
-                                    Task { await store.applyTailscaleDialerProxy(groupName) }
+                                    Task {
+                                        await store.applyTailscaleDialerProxy(groupName)
+                                        lastCommittedSettings = store.tailscaleSettings
+                                    }
                                 } label: {
                                     HStack {
                                         Text("走策略组：\(groupName)")
@@ -117,23 +181,27 @@ struct TailscaleConfigView: View {
                         } label: {
                             Image(systemName: "chevron.up.chevron.down.circle.fill")
                                 .foregroundStyle(Color.accentColor)
+                                .frame(width: 30, height: 30)
                         }
+                        .buttonStyle(.borderless)
                         .accessibilityLabel("快速选择前置拨号代理")
                     }
                 }
 
-                Button("保存并应用 Tailscale 配置") {
-                    Task {
-                        await store.hotReloadTunnelIfConnected()
-                        await store.refreshTailscaleStatus()
-                        store.showBanner("Tailscale 配置已更新")
-                    }
+                Button {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    Task { await commitTailscaleChanges(silent: false) }
+                } label: {
+                    Label(
+                        hasUnsavedChanges ? "保存并应用 Tailscale 配置（有未保存修改）" : "保存并应用 Tailscale 配置",
+                        systemImage: "checkmark.circle.fill"
+                    )
+                    .fontWeight(.semibold)
                 }
-                .fontWeight(.semibold)
             } header: {
                 Text("Mesh 节点设置")
             } footer: {
-                Text("Concord 按需动态加载签名后的 ConcordTsnet 框架（未开启时 0 内存占用，开启后自动限制 Go 堆上限并直接路由 100.64.0.0/10 与 MagicDNS）。")
+                Text("Concord 按需动态加载签名后的 ConcordTsnet 框架（未开启时 0 内存占用，开启后自动限制 Go 堆上限并直接路由 100.64.0.0/10 与 MagicDNS）。离开此页时未保存修改也会自动生效。")
             }
 
             if store.isConnected && store.tailscaleSettings.enabled {
@@ -143,11 +211,14 @@ struct TailscaleConfigView: View {
                         if !st.name.isEmpty {
                             LabeledContent("Tailnet", value: st.name)
                         }
+                        if !st.exitNode.isEmpty {
+                            LabeledContent("当前 Exit Node", value: st.exitNode)
+                        }
                         if let own = st.own, !own.addrs.isEmpty {
                             ForEach(own.addrs, id: \.self) { ip in
                                 Button {
                                     UIPasteboard.general.string = ip
-                                    store.showBanner("已复制本机 Tailnet IP: \(ip)")
+                                    store.showBanner("已复制本机 Tailnet 地址: \(ip)")
                                 } label: {
                                     HStack {
                                         Text("本机地址")
@@ -172,7 +243,18 @@ struct TailscaleConfigView: View {
                                 .foregroundStyle(.red)
                         }
 
-                        if st.state == "needsLogin" || st.own == nil {
+                        if st.state == "needsApproval" {
+                            Label("设备已完成登录，正在等待 Tailnet 管理员在控制台批准此设备。", systemImage: "hourglass.badge.plus")
+                                .font(.footnote)
+                                .foregroundStyle(.orange)
+                        } else if st.state == "starting" && st.login.state != "ready" && st.login.url == nil {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                Text("Tailscale 节点正在初始化并连接控制服务器…")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else if st.state == "needsLogin" || st.own == nil {
                             if let authURL = resolvedLoginURL {
                                 Link(destination: authURL) {
                                     HStack {
@@ -198,10 +280,22 @@ struct TailscaleConfigView: View {
                                 }
 
                                 Button {
-                                    Task { await store.startTailscaleInteractiveLogin(forceNewLink: true) }
+                                    Task {
+                                        if hasUnsavedChanges {
+                                            await commitTailscaleChanges(silent: true)
+                                        }
+                                        await store.startTailscaleInteractiveLogin(forceNewLink: true)
+                                    }
                                 } label: {
-                                    Label("链接已过期？重新生成授权链接", systemImage: "arrow.clockwise")
-                                        .font(.footnote)
+                                    HStack(spacing: 6) {
+                                        if store.isRequestingTailscaleLogin {
+                                            ProgressView().controlSize(.mini)
+                                            Text("正在向控制端申请全新授权链接…")
+                                        } else {
+                                            Label("链接已过期？重新生成授权链接", systemImage: "arrow.clockwise")
+                                        }
+                                    }
+                                    .font(.footnote)
                                 }
                                 .disabled(store.isRequestingTailscaleLogin)
                             } else if st.login.state == "fetching" || store.isRequestingTailscaleLogin {
@@ -218,6 +312,7 @@ struct TailscaleConfigView: View {
                                         Button {
                                             Task {
                                                 await store.applyTailscaleDialerProxy(defaultProxy)
+                                                lastCommittedSettings = store.tailscaleSettings
                                             }
                                         } label: {
                                             Label("直连获取较慢？一键改走「\(defaultProxy)」代理连接控制端", systemImage: "bolt.horizontal.circle.fill")
@@ -228,7 +323,13 @@ struct TailscaleConfigView: View {
                                 .padding(.vertical, 2)
                             } else {
                                 Button {
-                                    Task { await store.startTailscaleInteractiveLogin(forceNewLink: false) }
+                                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                                    Task {
+                                        if hasUnsavedChanges {
+                                            await commitTailscaleChanges(silent: true)
+                                        }
+                                        await store.startTailscaleInteractiveLogin(forceNewLink: false)
+                                    }
                                 } label: {
                                     Label("申请并打开 Tailscale 网页授权登录", systemImage: "safari.fill")
                                         .fontWeight(.semibold)
@@ -237,8 +338,10 @@ struct TailscaleConfigView: View {
                                 if store.tailscaleSettings.dialerProxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                     let defaultProxy = store.primaryVisibleGroup?.name ?? candidateDialerGroups.first ?? "Proxy"
                                     Button {
+                                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                                         Task {
-                                            await store.applyTailscaleDialerProxy(defaultProxy)
+                                            store.tailscaleSettings.dialerProxy = defaultProxy
+                                            await commitTailscaleChanges(silent: true)
                                             await store.startTailscaleInteractiveLogin(forceNewLink: false)
                                         }
                                     } label: {
@@ -249,7 +352,10 @@ struct TailscaleConfigView: View {
                             }
                         } else {
                             Button(role: .destructive) {
-                                Task { await store.logoutTailscale() }
+                                Task {
+                                    await store.logoutTailscale()
+                                    lastCommittedSettings = store.tailscaleSettings
+                                }
                             } label: {
                                 Label("登出当前 Tailscale 设备", systemImage: "rectangle.portrait.and.arrow.right")
                             }
@@ -264,16 +370,20 @@ struct TailscaleConfigView: View {
                     }
                 }
 
-                if let peers = store.tailscaleStatus?.peers, !peers.isEmpty {
-                    Section("Tailnet 设备 (\(peers.filter(\.online).count) 在线 / 共 \(peers.count))") {
-                        ForEach(peers) { peer in
+                if !sortedPeers.isEmpty {
+                    Section("Tailnet 设备 (\(sortedPeers.filter(\.online).count) 在线 / 共 \(sortedPeers.count))") {
+                        ForEach(sortedPeers) { peer in
+                            let peerAddr = peer.primaryAddress
                             VStack(alignment: .leading, spacing: 5) {
-                                HStack {
+                                HStack(spacing: 6) {
                                     Circle()
                                         .fill(peer.online ? Color.green : Color.secondary.opacity(0.4))
                                         .frame(width: 8, height: 8)
                                     Text(peer.name.isEmpty ? peer.dnsName : peer.name)
                                         .font(.subheadline.weight(.semibold))
+                                    Text(peer.online ? "在线" : "离线")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(peer.online ? .green : .secondary)
                                     if !peer.os.isEmpty {
                                         Text(peer.os)
                                             .font(.caption2)
@@ -283,27 +393,29 @@ struct TailscaleConfigView: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    if let ip = peer.primaryIPv4 {
+                                    if let ip = peerAddr {
                                         Button {
                                             Task {
-                                                isPingingPeer = ip
-                                                defer { isPingingPeer = nil }
+                                                pingingPeers.insert(ip)
+                                                defer { pingingPeers.remove(ip) }
                                                 await store.pingTailscalePeer(address: ip)
                                             }
                                         } label: {
-                                            if isPingingPeer == ip {
+                                            if pingingPeers.contains(ip) {
                                                 ProgressView().controlSize(.mini)
                                             } else {
                                                 Text("Ping")
                                                     .font(.caption.weight(.semibold))
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 5)
+                                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
                                             }
                                         }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.mini)
+                                        .buttonStyle(.borderless)
                                     }
                                 }
 
-                                if let ip = peer.primaryIPv4 {
+                                if let ip = peerAddr {
                                     HStack {
                                         Text(ip)
                                             .font(.caption.monospaced())
@@ -311,7 +423,8 @@ struct TailscaleConfigView: View {
                                             .textSelection(.enabled)
                                         Spacer()
                                         if let ping = store.peerPingResults[ip] {
-                                            Text("\(ping.latencyMsString) · \(ping.path.uppercased()) (\(ping.via))")
+                                            let viaSuffix = ping.via.isEmpty ? "" : " (\(ping.via))"
+                                            Text("\(ping.latencyMsString) · \(ping.path.uppercased())\(viaSuffix)")
                                                 .font(.caption2.monospacedDigit().weight(.medium))
                                                 .foregroundStyle(ping.path == "direct" ? .green : .orange)
                                         }
@@ -319,6 +432,7 @@ struct TailscaleConfigView: View {
                                 }
                             }
                             .padding(.vertical, 3)
+                            .accessibilityValue(peer.online ? "在线" : "离线")
                         }
                     }
                 }
@@ -326,21 +440,19 @@ struct TailscaleConfigView: View {
 
             Section {
                 HStack {
-                    TextField("新增允许 Tailnet 访问的本机 TCP 端口", text: $newInboundPort)
+                    TextField("允许访问的本机 TCP 端口 (1024-65535)", text: $newInboundPort)
                         .keyboardType(.numberPad)
                     Button("添加") {
-                        if let port = Int(newInboundPort.trimmingCharacters(in: .whitespaces)),
-                           (2...65535).contains(port),
-                           !store.tailscaleSettings.extraInboundTCPPorts.contains(port) {
-                            store.tailscaleSettings.extraInboundTCPPorts.append(port)
-                            newInboundPort = ""
-                            Task { await store.hotReloadTunnelIfConnected() }
-                        }
+                        addInboundTCPPort()
                     }
-                    .disabled(Int(newInboundPort.trimmingCharacters(in: .whitespaces)) == nil)
+                    .buttonStyle(.borderless)
+                    .fontWeight(.semibold)
+                    .disabled(newInboundPort.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
 
-                if store.mcpSettings.enabled && store.mcpSettings.allowPeerAccess && store.mcpSettings.exposeToTailnet {
+                if store.mcpSettings.enabled && store.mcpSettings.allowPeerAccess
+                    && !store.mcpSettings.apiKey.trimmingCharacters(in: .whitespaces).isEmpty
+                    && store.mcpSettings.exposeToTailnet {
                     HStack {
                         Label("MCP 服务端口 \(store.mcpSettings.port)", systemImage: "checkmark.shield.fill")
                             .font(.subheadline)
@@ -358,33 +470,62 @@ struct TailscaleConfigView: View {
                 }
                 .onDelete { offsets in
                     store.tailscaleSettings.extraInboundTCPPorts.remove(atOffsets: offsets)
-                    Task { await store.hotReloadTunnelIfConnected() }
+                    Task { await commitTailscaleChanges(silent: true) }
                 }
             } header: {
                 Text("Tailnet 入站端口映射 (tailscaleInbound)")
             } footer: {
-                Text("放行后，同一 Tailnet 下的远端网关或桌面设备可直接通过这台 iPhone 的 100.x.y.z 地址访问对应端口。")
+                Text("放行 1024–65535 范围内的非特权端口后，同一 Tailnet 下的远端设备可直接通过本机 100.x.y.z 地址访问。")
             }
 
             Section {
                 Button {
-                    store.navigateToMore(.mcp)
+                    store.navigateToMcpInCurrentContext()
                 } label: {
                     Label("前往 AI 集成配置 MCP 服务器 (:\(store.mcpSettings.port)/v1/mcp)", systemImage: "sparkles.rectangle.stack.fill")
                 }
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Tailscale 组网")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if store.isConnected && store.tailscaleSettings.enabled {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await store.refreshTailscaleStatus() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
+            ToolbarItem(placement: .topBarTrailing) {
+                HStack(spacing: 12) {
+                    if hasUnsavedChanges {
+                        Button("保存") {
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                            Task { await commitTailscaleChanges(silent: false) }
+                        }
+                        .fontWeight(.bold)
                     }
-                    .accessibilityLabel("刷新 Tailscale 状态")
+                    if store.isConnected && store.tailscaleSettings.enabled {
+                        Button {
+                            Task { await store.refreshTailscaleStatus() }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .accessibilityLabel("刷新 Tailscale 状态")
+                    }
+                }
+            }
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                }
+            }
+        }
+        .onAppear {
+            if !didInitSnapshot {
+                lastCommittedSettings = store.tailscaleSettings
+                didInitSnapshot = true
+            }
+        }
+        .onDisappear {
+            if hasUnsavedChanges {
+                Task {
+                    await store.hotReloadTunnelIfConnected()
                 }
             }
         }
@@ -399,37 +540,72 @@ struct TailscaleConfigView: View {
             }
         }
     }
+
+    private func addInboundTCPPort() {
+        let raw = newInboundPort.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let port = Int(raw), (1024...65535).contains(port) else {
+            store.errorMessage = "请输入 1024 ~ 65535 之间的合法非特权 TCP 端口号"
+            return
+        }
+        if store.tailscaleSettings.extraInboundTCPPorts.contains(port) {
+            newInboundPort = ""
+            store.showBanner("TCP :\(port) 已在放行列表中")
+            return
+        }
+        store.tailscaleSettings.extraInboundTCPPorts.append(port)
+        store.tailscaleSettings.extraInboundTCPPorts.sort()
+        newInboundPort = ""
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        Task { await commitTailscaleChanges(silent: false) }
+    }
+
+    private func commitTailscaleChanges(silent: Bool) async {
+        let cleanHost = store.tailscaleSettings.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanExit = store.tailscaleSettings.exitNode.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanExit.isEmpty && cleanExit.lowercased() == cleanHost.lowercased() {
+            store.tailscaleSettings.exitNode = ""
+            store.errorMessage = "Exit Node 不能填写本机自身主机名"
+            return
+        }
+        lastCommittedSettings = store.tailscaleSettings
+        await store.hotReloadTunnelIfConnected()
+        if store.isConnected && store.tailscaleSettings.enabled {
+            await store.refreshTailscaleStatus()
+        }
+        if !silent {
+            store.showBanner(store.isConnected ? "Tailscale 配置已保存并生效" : "Tailscale 配置已保存")
+        }
+    }
 }
 
-// MARK: - Surge 6.11 "AI 集成" (HTTP API & MCP Server Configuration View)
+// MARK: - "AI 集成" (HTTP API & MCP Server Configuration View)
 
 struct McpServerConfigView: View {
     @EnvironmentObject private var store: ConcordStore
     @State private var portText: String = ""
+    @State private var showApiKeyPlaintext: Bool = false
     @State private var showToolsSheet = false
+    @State private var lastCommittedMcp: ManagedMcpSettings?
+    @State private var didInitSnapshot = false
 
-    private var candidateDialerGroups: [String] {
-        var names: [String] = []
-        if let pg = store.proxyGroups {
-            for name in pg.order where !names.contains(name) && name.uppercased() != "TAILSCALE" {
-                names.append(name)
-            }
-            for g in pg.groups where !names.contains(g.name) && g.name.uppercased() != "TAILSCALE" {
-                names.append(g.name)
-            }
+    private var parsedValidPort: UInt16? {
+        let trimmed = portText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let val = UInt16(trimmed), (1024...65535).contains(Int(val)) else {
+            return nil
         }
-        if names.isEmpty {
-            names.append("Proxy")
-        }
-        return names
+        return val
     }
 
-    private var resolvedLoginURL: URL? {
-        if let raw = store.tailscaleStatus?.login.url ?? store.runtimeSnapshot?.tailscaleBrief?.loginURL,
-           !raw.isEmpty {
-            return URL(string: raw)
-        }
-        return nil
+    private var isPortInputInvalid: Bool {
+        !portText.isEmpty && parsedValidPort == nil
+    }
+
+    private var hasUnsavedChanges: Bool {
+        guard didInitSnapshot, let lastCommittedMcp else { return false }
+        let candidatePort = parsedValidPort ?? store.mcpSettings.port
+        var current = store.mcpSettings
+        current.port = candidatePort
+        return current != lastCommittedMcp
     }
 
     var body: some View {
@@ -439,23 +615,42 @@ struct McpServerConfigView: View {
                     get: { store.mcpSettings.enabled },
                     set: { val in
                         store.mcpSettings.enabled = val
-                        Task { await store.hotReloadTunnelIfConnected() }
+                        _ = commitMcpSettings(showToast: false)
                     }
                 ))
 
-                LabeledContent("访问端口") {
-                    TextField("6171", text: $portText)
-                        .keyboardType(.numberPad)
-                        .multilineTextAlignment(.trailing)
-                        .font(.subheadline.monospacedDigit())
-                        .onSubmit { commitPort() }
+                VStack(alignment: .leading, spacing: 4) {
+                    LabeledContent("访问端口 (1024-65535)") {
+                        TextField("6171", text: $portText)
+                            .keyboardType(.numberPad)
+                            .multilineTextAlignment(.trailing)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(isPortInputInvalid ? .red : .primary)
+                            .onChange(of: portText) { _, _ in
+                                if let valid = parsedValidPort {
+                                    store.mcpSettings.port = valid
+                                }
+                            }
+                    }
+                    if isPortInputInvalid {
+                        Text("端口需在 1024 ~ 65535 之间（iOS 扩展不允许绑定 <1024 的特权端口）")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                    }
                 }
 
                 Toggle("允许 Wi-Fi 与外部网络访问 (allow-peer-access)", isOn: Binding(
                     get: { store.mcpSettings.allowPeerAccess },
                     set: { val in
                         store.mcpSettings.allowPeerAccess = val
-                        commitPort()
+                        if val && store.mcpSettings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            _ = store.generateRandomMcpApiKey(autoReload: false)
+                            showApiKeyPlaintext = true
+                            _ = commitMcpSettings(showToast: false)
+                            store.showBanner("已自动生成访问密钥以保护局域网/Tailnet 开放端口")
+                        } else {
+                            _ = commitMcpSettings(showToast: false)
+                        }
                     }
                 ))
 
@@ -464,37 +659,61 @@ struct McpServerConfigView: View {
                         get: { store.mcpSettings.exposeToTailnet },
                         set: { val in
                             store.mcpSettings.exposeToTailnet = val
-                            Task { await store.hotReloadTunnelIfConnected() }
+                            _ = commitMcpSettings(showToast: false)
                         }
                     ))
                 }
             } header: {
                 Text("HTTP API & MCP 服务器")
             } footer: {
-                Text("允许 Claude Code、Codex 等 AI 智能体通过 Model Context Protocol 查看和控制 Concord。端点为端口上的 /v1/mcp（默认 6171），兼容 2025-11-25 / 2025-06-18 / 2025-03-26 Streamable HTTP 协议，常驻于后台 PacketTunnel 扩展。")
+                Text("允许 Claude Code、Codex 等 AI 智能体通过 Model Context Protocol 查看和控制 Concord。端点为 /v1/mcp（默认端口 6171），兼容 2025-11-25 / 2025-06-18 Streamable HTTP 协议，常驻于后台隧道扩展。")
             }
 
             Section {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("访问密码 / X-Key（放在 X-Key 请求头或 Authorization: Bearer <密钥> 发送，留空免密）")
+                    Text("访问密钥 / X-Key（通过 Authorization: Bearer <密钥> 或 X-Key 请求头发送；开启外部访问时必填）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    TextField("可选访问密钥", text: $store.mcpSettings.apiKey)
+                    HStack(spacing: 8) {
+                        Group {
+                            if showApiKeyPlaintext {
+                                TextField("留空仅允许本机非浏览器访问", text: $store.mcpSettings.apiKey)
+                            } else {
+                                SecureField("留空仅允许本机非浏览器访问", text: $store.mcpSettings.apiKey)
+                            }
+                        }
                         .font(.footnote.monospaced())
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+
+                        Button {
+                            showApiKeyPlaintext.toggle()
+                        } label: {
+                            Image(systemName: showApiKeyPlaintext ? "eye.slash.fill" : "eye.fill")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 30, height: 30)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(showApiKeyPlaintext ? "隐藏密钥" : "显示密钥")
+                    }
                 }
 
                 Button {
-                    commitPort()
-                    store.showBanner("MCP 服务器设置已生效")
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    _ = commitMcpSettings(showToast: true)
                 } label: {
-                    Label("保存并应用", systemImage: "checkmark.circle.fill")
-                        .fontWeight(.semibold)
+                    Label(
+                        hasUnsavedChanges ? "保存并应用（有未保存修改）" : "保存并应用",
+                        systemImage: "checkmark.circle.fill"
+                    )
+                    .fontWeight(.semibold)
                 }
+                .disabled(isPortInputInvalid)
 
                 Button {
-                    store.generateRandomMcpApiKey()
+                    _ = store.generateRandomMcpApiKey(autoReload: false)
+                    showApiKeyPlaintext = true
+                    _ = commitMcpSettings(showToast: false)
                     store.showBanner("已生成并应用新的访问密钥")
                 } label: {
                     Label("随机生成新密钥", systemImage: "key.radiowaves.forward.fill")
@@ -520,32 +739,38 @@ struct McpServerConfigView: View {
                 }
 
                 Button {
+                    guard commitMcpSettings(showToast: false) else { return }
                     UIPasteboard.general.string = store.buildClaudeCodeMcpCommand()
                     store.showBanner("已复制 Claude Code 命令")
                 } label: {
                     Label("复制 Claude Code 命令", systemImage: "terminal.fill")
                         .fontWeight(.medium)
                 }
+                .disabled(isPortInputInvalid)
 
                 Button {
+                    guard commitMcpSettings(showToast: false) else { return }
                     UIPasteboard.general.string = store.buildCodexMcpToml()
                     store.showBanner("已复制 Codex 配置")
                 } label: {
                     Label("复制 Codex 配置 (TOML)", systemImage: "curlybraces")
                         .fontWeight(.medium)
                 }
+                .disabled(isPortInputInvalid)
 
                 Button {
+                    guard commitMcpSettings(showToast: false) else { return }
                     UIPasteboard.general.string = store.buildMcpClientConfigJSON()
                     store.showBanner("已复制通用 MCP JSON 配置")
                 } label: {
                     Label("复制通用客户端 JSON 配置 (Hermes / Cursor)", systemImage: "doc.on.doc.fill")
                 }
+                .disabled(isPortInputInvalid)
 
                 Button {
                     showToolsSheet = true
                 } label: {
-                    Label("查看内置的 28 个 Concord MCP 工具清单", systemImage: "wrench.and.screwdriver")
+                    Label("查看内置的 29 个 Concord MCP 工具清单", systemImage: "wrench.and.screwdriver")
                 }
             } header: {
                 Text("AI 客户端一键接入")
@@ -553,23 +778,63 @@ struct McpServerConfigView: View {
                 Text("复制可直接用于 Claude Code、Codex 或其他 MCP 客户端的配置。配置中包含访问密钥，拥有控制 Concord 的完整权限。")
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("AI 集成")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if hasUnsavedChanges && !isPortInputInvalid {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("保存") {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        _ = commitMcpSettings(showToast: true)
+                    }
+                    .fontWeight(.bold)
+                }
+            }
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    if !isPortInputInvalid && hasUnsavedChanges {
+                        _ = commitMcpSettings(showToast: true)
+                    }
+                }
+            }
+        }
         .onAppear {
             portText = String(store.mcpSettings.port)
+            if !didInitSnapshot {
+                lastCommittedMcp = store.mcpSettings
+                didInitSnapshot = true
+            }
+        }
+        .onDisappear {
+            if !isPortInputInvalid && hasUnsavedChanges {
+                _ = commitMcpSettings(showToast: false)
+            }
         }
         .sheet(isPresented: $showToolsSheet) {
             mcpToolsListSheet
         }
     }
 
-    private func commitPort() {
-        if let parsed = UInt16(portText.trimmingCharacters(in: .whitespaces)), parsed > 1024 {
-            store.mcpSettings.port = parsed
-        } else {
-            portText = String(store.mcpSettings.port)
+    @discardableResult
+    private func commitMcpSettings(showToast: Bool) -> Bool {
+        guard let validPort = parsedValidPort else {
+            store.errorMessage = "访问端口无效，请填写 1024 ~ 65535 之间的数字"
+            return false
         }
+        store.mcpSettings.port = validPort
+        if store.mcpSettings.allowPeerAccess && store.mcpSettings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            _ = store.generateRandomMcpApiKey(autoReload: false)
+            showApiKeyPlaintext = true
+        }
+        lastCommittedMcp = store.mcpSettings
         Task { await store.hotReloadTunnelIfConnected() }
+        if showToast {
+            store.showBanner(store.isConnected ? "MCP 服务器设置已保存并生效" : "MCP 服务器设置已保存")
+        }
+        return true
     }
 
     private var mcpToolsListSheet: some View {
@@ -583,9 +848,9 @@ struct McpServerConfigView: View {
             ("concord_list_proxy_groups", "列出全部策略组、候选节点与延迟历史"),
             ("concord_select_proxy", "切换指定策略组的出站节点"),
             ("concord_test_proxy_delay", "对指定节点或策略组执行实时 URL 延迟测速"),
-            ("concord_test_group_delays", "并发测试指定策略组（或全部可见策略组）下所有节点的延迟"),
-            ("concord_list_providers", "列出外部 Proxy Providers"),
-            ("concord_update_provider", "远程拉取并热更新指定 Proxy Provider"),
+            ("concord_test_group_delays", "限流并发测试指定策略组（或全部可见策略组）下所有节点的延迟"),
+            ("concord_list_providers", "列出外部 Proxy / Rule Providers"),
+            ("concord_update_provider", "远程拉取并热更新指定外部资源集"),
             ("concord_get_traffic", "查询实时速率与累计流量，支持重置计数"),
             ("concord_list_connections", "查询和过滤当前活动 TCP/UDP 连接及命中规则"),
             ("concord_close_connections", "按 ID 或全量强制断开活动连接"),
@@ -596,7 +861,7 @@ struct McpServerConfigView: View {
             ("concord_run_diagnostics", "一键执行全面网络诊断（内存、内部 DNS、策略延迟、出口 IP、Tailscale）"),
             ("concord_get_logs", "按级别与关键字过滤读取内核实时日志"),
             ("concord_mitm_status", "查看 MITM CA 根证书与 Surge 模块运行生效状态"),
-            ("concord_mitm_fetch_modules", "重新拉取模块引用的远程 JS 脚本资源"),
+            ("concord_mitm_fetch_modules", "刷新模块引用的脚本资源"),
             ("concord_mitm_run_script", "手动触发运行模块内的定时、事件或 Panel 面板脚本并返回日志结果"),
             ("concord_mitm_query_captures", "查询拦截的 HTTP/HTTPS 抓包摘要"),
             ("concord_mitm_get_exchange", "查看指定抓包 ID 的完整 Header、改写轨迹与解码 Body"),

@@ -1,23 +1,43 @@
+import CoreFoundation
+import CryptoKit
 import Foundation
 import Network
 
 /// Stateless MCP (Model Context Protocol, Streamable HTTP `2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05`)
 /// server running inside `PacketTunnelProvider` (`127.0.0.1:6171/v1/mcp`, or `0.0.0.0:6171/v1/mcp` +
-/// Tailscale `tailscaleInbound` when `allowPeerAccess` is enabled), aligned with Surge 6.11 `SGMCPServer`.
-final class TunnelMcpServer {
+/// Tailscale `tailscaleInbound` when `allowPeerAccess` and `apiKey` are enabled).
+final class TunnelMcpServer: @unchecked Sendable {
     struct HostContext {
         var snapshotProvider: () -> TunnelIPC.RuntimeSnapshot
+        var allConnectionsProvider: () -> [ConcordConnectionItem]
+        var activeRoutingModeProvider: () -> String
+        var didChangeRoutingMode: (String) -> Void
+        var didSelectProxy: (String, String) -> Void
         var clearLogs: () -> Void
+    }
+
+    private struct ParsedHTTPHead {
+        let method: String
+        let path: String
+        let headers: [String: String]
+        let headerEndIndex: Int
+        let isChunked: Bool
+        let contentLength: Int?
+        let expectsContinue: Bool
     }
 
     private let queue = DispatchQueue(label: "app.concord.ios.tunnel.mcp")
     private let stateLock = NSLock()
     private var listener: NWListener?
+    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private var currentSettings = ManagedMcpSettings(enabled: false)
+    private var activeBindAllInterfaces = false
+    private var activePort: UInt16 = 0
     private var activeEndpoint: String?
     private var handledCallCount: Int = 0
     private let hostContext: HostContext
 
+    private let maxConcurrentConnections = 16
     private let maxRequestBytes = 512 * 1024
     private let maxToolOutputBytes = 192 * 1024
 
@@ -26,19 +46,32 @@ final class TunnelMcpServer {
     }
 
     var statusSummary: (endpoint: String?, callCount: Int) {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return (activeEndpoint, handledCallCount)
+        stateLock.withLock {
+            (activeEndpoint, handledCallCount)
+        }
     }
 
     func apply(settings: ManagedMcpSettings) {
         queue.async {
-            if self.listener != nil, self.currentSettings == settings {
+            let trimmedKey = settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Security invariant: never bind `0.0.0.0` (`allowPeerAccess`) with an empty API key!
+            let effectivePeerAccess = settings.allowPeerAccess && !trimmedKey.isEmpty
+            let validPort = (1024...65535).contains(Int(settings.port))
+
+            // If listener socket parameters (`enabled`, `port`, `effectivePeerAccess`) haven't changed and listener is live,
+            // update `currentSettings` (e.g. `apiKey` / `exposeToTailnet`) in-place without tearing down the socket!
+            if self.listener != nil,
+               settings.enabled,
+               validPort,
+               self.activePort == settings.port,
+               self.activeBindAllInterfaces == effectivePeerAccess {
+                self.currentSettings = settings
                 return
             }
+
             self.stopOnQueue()
             self.currentSettings = settings
-            guard settings.enabled, settings.port > 1,
+            guard settings.enabled, validPort,
                   let nwPort = NWEndpoint.Port(rawValue: settings.port) else {
                 return
             }
@@ -46,40 +79,44 @@ final class TunnelMcpServer {
             do {
                 let params = NWParameters.tcp
                 params.allowLocalEndpointReuse = true
-                params.acceptLocalOnly = !settings.allowPeerAccess
+                params.acceptLocalOnly = !effectivePeerAccess
 
                 let newListener = try NWListener(using: params, on: nwPort)
-                let bindHost = settings.allowPeerAccess ? "0.0.0.0" : "127.0.0.1"
+                let bindHost = effectivePeerAccess ? "0.0.0.0" : "127.0.0.1"
                 let endpointText = "http://\(bindHost):\(settings.port)/v1/mcp"
 
-                newListener.stateUpdateHandler = { [weak self] state in
-                    guard let self else { return }
+                newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+                    guard let self, let newListener, self.listener === newListener else { return }
                     switch state {
                     case .ready:
-                        self.stateLock.lock()
-                        self.activeEndpoint = endpointText
-                        self.stateLock.unlock()
+                        self.stateLock.withLock {
+                            self.activeEndpoint = endpointText
+                        }
                     case .failed, .cancelled:
-                        self.stateLock.lock()
-                        if self.activeEndpoint == endpointText {
+                        self.listener = nil
+                        self.activePort = 0
+                        self.stateLock.withLock {
                             self.activeEndpoint = nil
                         }
-                        self.stateLock.unlock()
                     default:
                         break
                     }
                 }
 
                 newListener.newConnectionHandler = { [weak self] conn in
-                    self?.handleConnection(conn, settings: settings)
+                    self?.handleConnection(conn)
                 }
 
                 self.listener = newListener
+                self.activePort = settings.port
+                self.activeBindAllInterfaces = effectivePeerAccess
                 newListener.start(queue: self.queue)
             } catch {
-                self.stateLock.lock()
-                self.activeEndpoint = nil
-                self.stateLock.unlock()
+                self.listener = nil
+                self.activePort = 0
+                self.stateLock.withLock {
+                    self.activeEndpoint = nil
+                }
             }
         }
     }
@@ -90,80 +127,295 @@ final class TunnelMcpServer {
         }
     }
 
-    private func stopOnQueue() {
-        listener?.cancel()
-        listener = nil
-        stateLock.lock()
-        activeEndpoint = nil
-        stateLock.unlock()
+    func stopAndWait() async {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                self.stopOnQueue()
+                continuation.resume()
+            }
+        }
     }
 
-    // MARK: - HTTP Connection Framing
+    private func stopOnQueue() {
+        let oldListener = listener
+        listener = nil
+        activePort = 0
+        oldListener?.cancel()
 
-    private func handleConnection(_ connection: NWConnection, settings: ManagedMcpSettings) {
+        for (_, conn) in activeConnections {
+            conn.cancel()
+        }
+        activeConnections.removeAll()
+
+        stateLock.withLock {
+            activeEndpoint = nil
+        }
+    }
+
+    // MARK: - HTTP Connection Framing (`Content-Length` + `Transfer-Encoding: chunked` + `100-continue` + Read Timeout)
+
+    private func handleConnection(_ connection: NWConnection) {
+        if activeConnections.count >= maxConcurrentConnections {
+            connection.cancel()
+            return
+        }
+        let connId = ObjectIdentifier(connection)
+        activeConnections[connId] = connection
+
+        let timeoutItem = DispatchWorkItem { [weak self, weak connection] in
+            guard let self, let connection else { return }
+            self.activeConnections.removeValue(forKey: connId)
+            connection.cancel()
+        }
+        queue.asyncAfter(deadline: .now() + 15.0, execute: timeoutItem)
+
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .cancelled, .failed:
+                timeoutItem.cancel()
+                self?.activeConnections.removeValue(forKey: connId)
+            default:
+                break
+            }
+        }
+
+        let snapshotSettings = currentSettings
         connection.start(queue: queue)
-        receiveHTTPRequest(on: connection, buffer: Data(), settings: settings)
+        receiveHTTPRequest(
+            on: connection,
+            buffer: Data(),
+            cachedHead: nil,
+            sentContinue: false,
+            timeoutItem: timeoutItem,
+            settings: snapshotSettings
+        )
     }
 
     private func receiveHTTPRequest(
         on connection: NWConnection,
         buffer: Data,
+        cachedHead: ParsedHTTPHead?,
+        sentContinue: Bool,
+        timeoutItem: DispatchWorkItem,
         settings: ManagedMcpSettings
     ) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] chunk, _, isComplete, error in
             guard let self else {
+                timeoutItem.cancel()
                 connection.cancel()
                 return
             }
             if error != nil {
+                timeoutItem.cancel()
                 connection.cancel()
                 return
             }
 
             var accumulated = buffer
-            if let chunk {
+            if let chunk, !chunk.isEmpty {
                 accumulated.append(chunk)
             }
 
-            if accumulated.count > self.maxRequestBytes {
-                self.sendHTTP(on: connection, status: "413 Payload Too Large", contentType: "application/json", body: Data("{\"error\":\"payload_too_large\"}".utf8))
+            if accumulated.count > self.maxRequestBytes + 16384 {
+                timeoutItem.cancel()
+                self.sendHTTP(
+                    on: connection,
+                    status: "413 Payload Too Large",
+                    contentType: "application/json",
+                    body: Data("{\"error\":\"payload_too_large\"}".utf8)
+                )
                 return
             }
 
-            let separator = Data("\r\n\r\n".utf8)
-            if let headerRange = accumulated.range(of: separator) {
-                let headerData = accumulated.subdata(in: 0..<headerRange.lowerBound)
-                let bodyStart = headerRange.upperBound
-                let headerText = String(data: headerData, encoding: .utf8) ?? ""
-                let parsed = Self.parseHTTPHead(headerText)
-                let expectedBodyLen = Int(parsed.headers["content-length"] ?? "0") ?? 0
-                let currentBodyLen = accumulated.count - bodyStart
-
-                if currentBodyLen < expectedBodyLen && !isComplete {
-                    self.receiveHTTPRequest(on: connection, buffer: accumulated, settings: settings)
+            var head = cachedHead
+            if head == nil {
+                let separator = Data("\r\n\r\n".utf8)
+                if let headerRange = accumulated.range(of: separator) {
+                    let headerData = accumulated.subdata(in: 0..<headerRange.lowerBound)
+                    guard let headerText = String(data: headerData, encoding: .utf8) else {
+                        timeoutItem.cancel()
+                        self.sendHTTP(on: connection, status: "400 Bad Request", contentType: "application/json", body: Data("{\"error\":\"bad_header\"}".utf8))
+                        return
+                    }
+                    let rawParsed = Self.parseHTTPHead(headerText)
+                    let te = rawParsed.headers["transfer-encoding"]?.lowercased() ?? ""
+                    let isChunked = te.contains("chunked")
+                    var parsedCL: Int?
+                    if let clStr = rawParsed.headers["content-length"] {
+                        guard let clVal = Int(clStr), clVal >= 0 else {
+                            timeoutItem.cancel()
+                            self.sendHTTP(on: connection, status: "400 Bad Request", contentType: "application/json", body: Data("{\"error\":\"invalid_content_length\"}".utf8))
+                            return
+                        }
+                        if clVal > self.maxRequestBytes {
+                            timeoutItem.cancel()
+                            self.sendHTTP(on: connection, status: "413 Payload Too Large", contentType: "application/json", body: Data("{\"error\":\"payload_too_large\"}".utf8))
+                            return
+                        }
+                        parsedCL = clVal
+                    }
+                    let expects100 = (rawParsed.headers["expect"]?.lowercased().contains("100-continue") == true)
+                    head = ParsedHTTPHead(
+                        method: rawParsed.method,
+                        path: rawParsed.path,
+                        headers: rawParsed.headers,
+                        headerEndIndex: headerRange.upperBound,
+                        isChunked: isChunked,
+                        contentLength: parsedCL,
+                        expectsContinue: expects100
+                    )
+                } else if accumulated.count > 16384 {
+                    timeoutItem.cancel()
+                    self.sendHTTP(on: connection, status: "431 Request Header Fields Too Large", contentType: "application/json", body: Data("{\"error\":\"headers_too_large\"}".utf8))
+                    return
+                } else if isComplete {
+                    timeoutItem.cancel()
+                    connection.cancel()
+                    return
+                } else {
+                    self.receiveHTTPRequest(
+                        on: connection,
+                        buffer: accumulated,
+                        cachedHead: nil,
+                        sentContinue: sentContinue,
+                        timeoutItem: timeoutItem,
+                        settings: settings
+                    )
                     return
                 }
+            }
 
-                let endIdx = min(accumulated.count, bodyStart + max(0, expectedBodyLen))
-                let bodyData = (expectedBodyLen > 0 && endIdx >= bodyStart)
-                    ? accumulated.subdata(in: bodyStart..<endIdx)
-                    : accumulated.subdata(in: bodyStart..<accumulated.count)
+            guard let parsedHead = head else { return }
 
-                Task {
-                    await self.dispatchHTTPRequest(
+            var didSendContinue = sentContinue
+            if parsedHead.expectsContinue && !didSendContinue {
+                didSendContinue = true
+                connection.send(content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), completion: .contentProcessed { _ in })
+            }
+
+            let rawBodySlice = accumulated.subdata(in: parsedHead.headerEndIndex..<accumulated.count)
+
+            if parsedHead.isChunked {
+                switch Self.decodeChunkedBody(rawBodySlice, maxBytes: self.maxRequestBytes) {
+                case .complete(let decodedBody):
+                    timeoutItem.cancel()
+                    self.launchRequestTask(on: connection, head: parsedHead, body: decodedBody, settings: settings)
+                case .needMore:
+                    if isComplete {
+                        timeoutItem.cancel()
+                        self.sendHTTP(on: connection, status: "400 Bad Request", contentType: "application/json", body: Data("{\"error\":\"incomplete_chunked_body\"}".utf8))
+                    } else {
+                        self.receiveHTTPRequest(
+                            on: connection,
+                            buffer: accumulated,
+                            cachedHead: parsedHead,
+                            sentContinue: didSendContinue,
+                            timeoutItem: timeoutItem,
+                            settings: settings
+                        )
+                    }
+                case .tooLarge:
+                    timeoutItem.cancel()
+                    self.sendHTTP(on: connection, status: "413 Payload Too Large", contentType: "application/json", body: Data("{\"error\":\"payload_too_large\"}".utf8))
+                case .malformed:
+                    timeoutItem.cancel()
+                    self.sendHTTP(on: connection, status: "400 Bad Request", contentType: "application/json", body: Data("{\"error\":\"malformed_chunked_body\"}".utf8))
+                }
+                return
+            }
+
+            let expectedLen = parsedHead.contentLength ?? 0
+            if rawBodySlice.count < expectedLen {
+                if isComplete {
+                    timeoutItem.cancel()
+                    self.sendHTTP(on: connection, status: "400 Bad Request", contentType: "application/json", body: Data("{\"error\":\"incomplete_body\"}".utf8))
+                } else {
+                    self.receiveHTTPRequest(
                         on: connection,
-                        method: parsed.method,
-                        path: parsed.path,
-                        headers: parsed.headers,
-                        body: bodyData,
+                        buffer: accumulated,
+                        cachedHead: parsedHead,
+                        sentContinue: didSendContinue,
+                        timeoutItem: timeoutItem,
                         settings: settings
                     )
                 }
-            } else if isComplete {
-                connection.cancel()
-            } else {
-                self.receiveHTTPRequest(on: connection, buffer: accumulated, settings: settings)
+                return
             }
+
+            timeoutItem.cancel()
+            let exactBody = expectedLen > 0 ? rawBodySlice.subdata(in: 0..<expectedLen) : Data()
+            self.launchRequestTask(on: connection, head: parsedHead, body: exactBody, settings: settings)
+        }
+    }
+
+    private enum ChunkDecodeState {
+        case complete(Data)
+        case needMore
+        case tooLarge
+        case malformed
+    }
+
+    private static func decodeChunkedBody(_ input: Data, maxBytes: Int) -> ChunkDecodeState {
+        var cursor = 0
+        var out = Data()
+        let crlf = Data("\r\n".utf8)
+
+        while true {
+            guard let lineEnd = input.range(of: crlf, options: [], in: cursor..<input.count) else {
+                return .needMore
+            }
+            let sizeLineData = input.subdata(in: cursor..<lineEnd.lowerBound)
+            guard let sizeLine = String(data: sizeLineData, encoding: .ascii) else {
+                return .malformed
+            }
+            let hexPart = sizeLine.split(separator: ";").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+            guard !hexPart.isEmpty, let chunkLen = Int(hexPart, radix: 16), chunkLen >= 0 else {
+                return .malformed
+            }
+            cursor = lineEnd.upperBound
+
+            if chunkLen == 0 {
+                // Require terminating CRLF (or trailer headers ending with CRLFCRLF)
+                if input.count - cursor >= 2 && input.subdata(in: cursor..<(cursor + 2)) == crlf {
+                    return .complete(out)
+                }
+                if let trailerEnd = input.range(of: Data("\r\n\r\n".utf8), options: [], in: cursor..<input.count) {
+                    _ = trailerEnd
+                    return .complete(out)
+                }
+                return .needMore
+            }
+
+            if out.count + chunkLen > maxBytes {
+                return .tooLarge
+            }
+            guard input.count - cursor >= chunkLen + 2 else {
+                return .needMore
+            }
+            out.append(input.subdata(in: cursor..<(cursor + chunkLen)))
+            cursor += chunkLen
+            guard input.subdata(in: cursor..<(cursor + 2)) == crlf else {
+                return .malformed
+            }
+            cursor += 2
+        }
+    }
+
+    private func launchRequestTask(
+        on connection: NWConnection,
+        head: ParsedHTTPHead,
+        body: Data,
+        settings: ManagedMcpSettings
+    ) {
+        Task {
+            await self.dispatchHTTPRequest(
+                on: connection,
+                method: head.method,
+                path: head.path,
+                headers: head.headers,
+                body: body,
+                settings: settings
+            )
         }
     }
 
@@ -179,7 +431,11 @@ final class TunnelMcpServer {
             if let colon = line.firstIndex(of: ":") {
                 let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                headers[k] = v
+                if let existing = headers[k], !existing.isEmpty {
+                    headers[k] = "\(existing), \(v)"
+                } else {
+                    headers[k] = v
+                }
             }
         }
         return (method, cleanPath, headers)
@@ -193,13 +449,31 @@ final class TunnelMcpServer {
         body: Data,
         settings: ManagedMcpSettings
     ) async {
-        if method == "OPTIONS" {
-            sendHTTP(on: connection, status: "204 No Content", contentType: "text/plain", body: Data())
+        // MCP Streamable HTTP DNS-rebinding & browser cross-site defense:
+        // Any browser request carrying an `Origin` header is rejected with `403 Forbidden` unless
+        // a non-empty `apiKey` is configured AND verified! Never emit `Access-Control-Allow-Origin: *`.
+        let hasBrowserOrigin = (headers["origin"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        let trimmedExpectedKey = settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if hasBrowserOrigin && (trimmedExpectedKey.isEmpty || !verifyAuthorization(headers: headers, expectedKey: trimmedExpectedKey)) {
+            let forbidden = Data("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32003,\"message\":\"Forbidden: cross-origin browser requests require an explicit MCP API key\"}}".utf8)
+            sendHTTP(on: connection, status: "403 Forbidden", contentType: "application/json", body: forbidden)
             return
         }
 
-        if !verifyAuthorization(headers: headers, expectedKey: settings.apiKey) {
-            let unauthorized = Data("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32001,\"message\":\"Unauthorized: invalid or missing Bearer / X-Key token\"}}".utf8)
+        if method == "OPTIONS" {
+            sendHTTP(
+                on: connection,
+                status: "204 No Content",
+                contentType: nil,
+                extraHeaders: ["Allow: POST, OPTIONS"],
+                body: Data()
+            )
+            return
+        }
+
+        if !verifyAuthorization(headers: headers, expectedKey: trimmedExpectedKey) {
+            let unauthorized = Data("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32001,\"message\":\"Unauthorized: invalid or missing Bearer / X-Key token\"}}".utf8)
             sendHTTP(on: connection, status: "401 Unauthorized", contentType: "application/json", body: unauthorized)
             return
         }
@@ -209,7 +483,7 @@ final class TunnelMcpServer {
             let healthObj: [String: Any] = [
                 "ok": true,
                 "server": "concord-ios-mcp",
-                "version": "1.2.5",
+                "version": ConcordAppInfo.version,
                 "uptimeSeconds": snap.uptimeSeconds,
                 "memoryFootprintMB": snap.memoryFootprintMB,
                 "toolsCount": Self.toolDefinitions.count
@@ -220,107 +494,135 @@ final class TunnelMcpServer {
         }
 
         guard path == "/v1/mcp" || path == "/mcp" else {
-            sendHTTP(on: connection, status: "404 Not Found", contentType: "application/json", body: Data("{\"error\":\"not_found\",\"endpoint\":\"/v1/mcp\"}".utf8))
+            sendHTTP(
+                on: connection,
+                status: "404 Not Found",
+                contentType: "application/json",
+                body: Data("{\"error\":\"not_found\",\"endpoint\":\"/v1/mcp\"}".utf8)
+            )
             return
         }
 
-        if method == "GET" {
-            let accept = headers["accept"]?.lowercased() ?? ""
-            if accept.contains("text/event-stream") {
-                sendHTTP(on: connection, status: "405 Method Not Allowed", contentType: "text/plain", body: Data())
-            } else {
-                let info: [String: Any] = [
-                    "name": "concord",
-                    "title": "Concord iOS",
-                    "version": "1.2.5",
-                    "protocol": "mcp-streamable-http",
-                    "tools": Self.toolDefinitions.count
-                ]
-                let data = (try? JSONSerialization.data(withJSONObject: info)) ?? Data("{}".utf8)
-                sendHTTP(on: connection, status: "200 OK", contentType: "application/json", body: data)
-            }
-            return
-        }
-
+        // Per MCP Streamable HTTP (`2025-06-18` / `2025-11-25`), stateless servers without an SSE stream
+        // MUST return `405 Method Not Allowed` for `GET` on the MCP endpoint.
         guard method == "POST" else {
-            sendHTTP(on: connection, status: "405 Method Not Allowed", contentType: "text/plain", body: Data())
+            sendHTTP(
+                on: connection,
+                status: "405 Method Not Allowed",
+                contentType: nil,
+                extraHeaders: ["Allow: POST, OPTIONS"],
+                body: Data()
+            )
             return
         }
 
         guard let parsedJSON = try? JSONSerialization.jsonObject(with: body) else {
-            let parseErr = Self.rpcErrorObject(id: NSNull(), code: -32700, message: "Parse error")
+            let parseErr = Self.rpcErrorObject(id: nil, code: -32700, message: "Parse error")
             let data = (try? JSONSerialization.data(withJSONObject: parseErr)) ?? Data()
-            sendHTTP(on: connection, status: "200 OK", contentType: "application/json", body: data)
+            sendHTTP(on: connection, status: "400 Bad Request", contentType: "application/json", body: data)
             return
         }
 
         if let single = parsedJSON as? [String: Any] {
-            if let reply = await handleJSONRPCMessage(single) {
-                let data = (try? JSONSerialization.data(withJSONObject: reply)) ?? Data()
+            let outcome = await handleJSONRPCMessage(single)
+            switch outcome {
+            case .reply(let replyObj):
+                let data = (try? JSONSerialization.data(withJSONObject: replyObj)) ?? Data()
                 sendHTTP(on: connection, status: "200 OK", contentType: "application/json", body: data)
-            } else {
-                sendHTTP(on: connection, status: "202 Accepted", contentType: "text/plain", body: Data())
+            case .acceptedNoBody:
+                sendHTTP(on: connection, status: "202 Accepted", contentType: nil, body: Data())
+            case .badRequest(let errObj):
+                let data = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data()
+                sendHTTP(on: connection, status: "400 Bad Request", contentType: "application/json", body: data)
             }
-        } else if let batch = parsedJSON as? [[String: Any]] {
+        } else if let batch = parsedJSON as? [Any] {
+            guard !batch.isEmpty else {
+                let inv = Self.rpcErrorObject(id: nil, code: -32600, message: "Invalid Request: empty batch")
+                let data = (try? JSONSerialization.data(withJSONObject: inv)) ?? Data()
+                sendHTTP(on: connection, status: "400 Bad Request", contentType: "application/json", body: data)
+                return
+            }
             var replies: [[String: Any]] = []
-            for item in batch {
-                if let reply = await handleJSONRPCMessage(item) {
-                    replies.append(reply)
+            for elem in batch {
+                guard let item = elem as? [String: Any] else {
+                    replies.append(Self.rpcErrorObject(id: nil, code: -32600, message: "Invalid Request"))
+                    continue
+                }
+                switch await handleJSONRPCMessage(item) {
+                case .reply(let r):
+                    replies.append(r)
+                case .badRequest(let errObj):
+                    replies.append(errObj)
+                case .acceptedNoBody:
+                    break
                 }
             }
             if replies.isEmpty {
-                sendHTTP(on: connection, status: "202 Accepted", contentType: "text/plain", body: Data())
+                sendHTTP(on: connection, status: "202 Accepted", contentType: nil, body: Data())
             } else {
                 let data = (try? JSONSerialization.data(withJSONObject: replies)) ?? Data()
                 sendHTTP(on: connection, status: "200 OK", contentType: "application/json", body: data)
             }
         } else {
-            let inv = Self.rpcErrorObject(id: NSNull(), code: -32600, message: "Expected a JSON-RPC 2.0 message.")
+            let inv = Self.rpcErrorObject(id: nil, code: -32600, message: "Expected a JSON-RPC 2.0 object or batch.")
             let data = (try? JSONSerialization.data(withJSONObject: inv)) ?? Data()
-            sendHTTP(on: connection, status: "200 OK", contentType: "application/json", body: data)
+            sendHTTP(on: connection, status: "400 Bad Request", contentType: "application/json", body: data)
         }
     }
 
     private func verifyAuthorization(headers: [String: String], expectedKey: String) -> Bool {
-        let trimmed = expectedKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return true }
+        guard !expectedKey.isEmpty else { return true }
 
-        var provided: String?
+        var candidates: [String] = []
         if let auth = headers["authorization"] {
-            if auth.lowercased().hasPrefix("bearer ") {
-                provided = String(auth.dropFirst(7)).trimmingCharacters(in: .whitespaces)
-            } else {
-                provided = auth.trimmingCharacters(in: .whitespaces)
+            for part in auth.split(separator: ",") {
+                let trimmedPart = part.trimmingCharacters(in: .whitespaces)
+                if trimmedPart.lowercased().hasPrefix("bearer ") {
+                    candidates.append(String(trimmedPart.dropFirst(7)).trimmingCharacters(in: .whitespaces))
+                } else if !trimmedPart.isEmpty {
+                    candidates.append(trimmedPart)
+                }
             }
-        } else if let xKey = headers["x-key"] {
-            provided = xKey.trimmingCharacters(in: .whitespaces)
-        } else if let apiKey = headers["x-api-key"] {
-            provided = apiKey.trimmingCharacters(in: .whitespaces)
+        }
+        if let xKey = headers["x-key"]?.trimmingCharacters(in: .whitespaces), !xKey.isEmpty {
+            candidates.append(xKey)
+        }
+        if let apiKey = headers["x-api-key"]?.trimmingCharacters(in: .whitespaces), !apiKey.isEmpty {
+            candidates.append(apiKey)
         }
 
-        guard let candidate = provided else { return false }
-        let lhs = Array(trimmed.utf8)
-        let rhs = Array(candidate.utf8)
-        guard lhs.count == rhs.count else { return false }
-        var diff: UInt8 = 0
-        for i in 0..<lhs.count {
-            diff |= (lhs[i] ^ rhs[i])
+        guard !candidates.isEmpty else { return false }
+        let expectedDigest = Array(SHA256.hash(data: Data(expectedKey.utf8)))
+
+        for candidate in candidates {
+            let candidateDigest = Array(SHA256.hash(data: Data(candidate.utf8)))
+            var diff: UInt8 = 0
+            for i in 0..<expectedDigest.count {
+                diff |= (expectedDigest[i] ^ candidateDigest[i])
+            }
+            if diff == 0 {
+                return true
+            }
         }
-        return diff == 0
+        return false
     }
 
     private func sendHTTP(
         on connection: NWConnection,
         status: String,
-        contentType: String,
+        contentType: String?,
+        extraHeaders: [String] = [],
         body: Data
     ) {
         var head = "HTTP/1.1 \(status)\r\n"
-        head += "Content-Type: \(contentType)\r\n"
+        if let contentType, !body.isEmpty {
+            head += "Content-Type: \(contentType)\r\n"
+        }
+        for h in extraHeaders {
+            head += "\(h)\r\n"
+        }
         head += "Content-Length: \(body.count)\r\n"
-        head += "Access-Control-Allow-Origin: *\r\n"
-        head += "Access-Control-Allow-Headers: Content-Type, Authorization, X-Key, X-API-Key, Mcp-Session-Id, MCP-Protocol-Version\r\n"
-        head += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        head += "Cache-Control: no-store\r\n"
         head += "Connection: close\r\n\r\n"
 
         var wire = Data(head.utf8)
@@ -330,17 +632,43 @@ final class TunnelMcpServer {
         })
     }
 
-    // MARK: - MCP JSON-RPC 2.0 Dispatcher (Surge 6.11 `SGMCPServer` parity)
+    // MARK: - MCP JSON-RPC 2.0 Dispatcher
 
-    private func handleJSONRPCMessage(_ msg: [String: Any]) async -> [String: Any]? {
-        let hasId = msg.keys.contains("id") && !(msg["id"] is NSNull)
-        let rpcId: Any = msg["id"] ?? NSNull()
-        guard let method = msg["method"] as? String else {
-            return hasId ? Self.rpcErrorObject(id: rpcId, code: -32600, message: "The message has no method.") : nil
+    private enum RpcDispatchOutcome {
+        case reply([String: Any])
+        case acceptedNoBody
+        case badRequest([String: Any])
+    }
+
+    private func handleJSONRPCMessage(_ msg: [String: Any]) async -> RpcDispatchOutcome {
+        let hasIdKey = msg.keys.contains("id")
+        let rawId = msg["id"]
+        let validId: Any? = {
+            if let s = rawId as? String { return s }
+            if let n = rawId as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { return n }
+            return nil
+        }()
+
+        // Client-sent JSON-RPC Response (contains `result` or `error` and no `method`) -> `202 Accepted`
+        if msg["method"] == nil {
+            if msg.keys.contains("result") || msg.keys.contains("error") {
+                return .acceptedNoBody
+            }
+            return .badRequest(Self.rpcErrorObject(id: validId, code: -32600, message: "Invalid Request: missing method"))
         }
 
-        if !hasId || method.hasPrefix("notifications/") {
-            return nil
+        guard let method = msg["method"] as? String else {
+            return .badRequest(Self.rpcErrorObject(id: validId, code: -32600, message: "Invalid Request: method must be a string"))
+        }
+
+        // JSON-RPC Notification (no `id` key, or `notifications/*`) -> `202 Accepted`
+        if !hasIdKey || method.hasPrefix("notifications/") {
+            return .acceptedNoBody
+        }
+
+        // Requests with `id: null` or boolean `id` violate MCP's `RequestId = string | number` schema
+        guard let rpcId = validId else {
+            return .badRequest(Self.rpcErrorObject(id: nil, code: -32600, message: "Invalid Request: id must be a string or number"))
         }
 
         let params = (msg["params"] as? [String: Any]) ?? [:]
@@ -350,7 +678,7 @@ final class TunnelMcpServer {
             let supported = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
             let clientVersion = (params["protocolVersion"] as? String) ?? "2025-06-18"
             let negotiated = supported.contains(clientVersion) ? clientVersion : "2025-06-18"
-            return Self.rpcResultObject(id: rpcId, result: [
+            return .reply(Self.rpcResultObject(id: rpcId, result: [
                 "protocolVersion": negotiated,
                 "capabilities": [
                     "tools": ["listChanged": false]
@@ -358,48 +686,48 @@ final class TunnelMcpServer {
                 "serverInfo": [
                     "name": "concord",
                     "title": "Concord iOS",
-                    "version": "1.2.5"
+                    "version": ConcordAppInfo.version
                 ],
-                "instructions": "Concord iOS PacketTunnel MCP server controlling Rust userspace TUN routing, Clash/Mihomo policy groups, MITM decrypted HTTP captures, HAR exports, Surge modules, internal DNS, diagnostics, and Tailscale mesh."
-            ])
+                "instructions": "Concord iOS PacketTunnel MCP server controlling Rust userspace TUN routing, Clash/Mihomo policy groups, MITM decrypted HTTP captures, HAR 1.2 exports, Surge modules, internal DNS, diagnostics, and Tailscale mesh."
+            ]))
 
         case "ping":
-            return Self.rpcResultObject(id: rpcId, result: [String: Any]())
+            return .reply(Self.rpcResultObject(id: rpcId, result: [String: Any]()))
 
         case "tools/list":
-            return Self.rpcResultObject(id: rpcId, result: [
+            return .reply(Self.rpcResultObject(id: rpcId, result: [
                 "tools": Self.toolDefinitions
-            ])
+            ]))
 
         case "tools/call":
             guard let toolName = params["name"] as? String else {
-                return Self.rpcErrorObject(id: rpcId, code: -32602, message: "The argument 'name' is required.")
+                return .reply(Self.rpcErrorObject(id: rpcId, code: -32602, message: "The argument 'name' is required."))
             }
             let args: [String: Any]
             if let rawArgs = params["arguments"], !(rawArgs is NSNull) {
                 guard let dict = rawArgs as? [String: Any] else {
-                    return Self.rpcErrorObject(id: rpcId, code: -32602, message: "The arguments must be an object.")
+                    return .reply(Self.rpcErrorObject(id: rpcId, code: -32602, message: "The arguments must be an object."))
                 }
                 args = dict
             } else {
                 args = [:]
             }
 
-            stateLock.lock()
-            handledCallCount += 1
-            stateLock.unlock()
+            stateLock.withLock {
+                handledCallCount += 1
+            }
 
             let (rawText, isError) = await executeTool(name: toolName, args: args)
             let safeText = truncateIfNeeded(rawText)
-            return Self.rpcResultObject(id: rpcId, result: [
+            return .reply(Self.rpcResultObject(id: rpcId, result: [
                 "content": [
                     ["type": "text", "text": safeText]
                 ],
                 "isError": isError
-            ])
+            ]))
 
         default:
-            return Self.rpcErrorObject(id: rpcId, code: -32601, message: "Method not found: \(method)")
+            return .reply(Self.rpcErrorObject(id: rpcId, code: -32601, message: "Method not found: \(method)"))
         }
     }
 
@@ -415,11 +743,56 @@ final class TunnelMcpServer {
         ["jsonrpc": "2.0", "id": id, "result": result]
     }
 
-    private static func rpcErrorObject(id: Any, code: Int, message: String) -> [String: Any] {
-        ["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]]
+    private static func rpcErrorObject(id: Any?, code: Int, message: String) -> [String: Any] {
+        var obj: [String: Any] = [
+            "jsonrpc": "2.0",
+            "error": ["code": code, "message": message]
+        ]
+        if let id {
+            obj["id"] = id
+        }
+        return obj
     }
 
-    // MARK: - 28 Concord MCP Tools Implementation
+    private static func parseStrictInteger(_ raw: Any?) -> Int64? {
+        if let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+            let d = n.doubleValue
+            guard d.isFinite, d == d.rounded(.towardZero),
+                  d >= Double(Int64.min), d <= Double(Int64.max) else {
+                return nil
+            }
+            return n.int64Value
+        }
+        if let s = raw as? String, let parsed = Int64(s.trimmingCharacters(in: .whitespaces)) {
+            return parsed
+        }
+        return nil
+    }
+
+    private func resolvePrimaryDiagnosticPolicy() async -> String {
+        let mode = hostContext.activeRoutingModeProvider().lowercased()
+        if mode == "direct" {
+            return "DIRECT"
+        }
+        guard let pg: ConcordProxyGroups = try? await ConcordCoreSession.shared.call(method: "proxy.groups") else {
+            return "DIRECT"
+        }
+        if mode == "global", let globalGroup = pg.groups.first(where: { $0.name.uppercased() == "GLOBAL" }) {
+            return globalGroup.now ?? globalGroup.name
+        }
+        let byName = Dictionary(uniqueKeysWithValues: pg.groups.map { ($0.name, $0) })
+        for orderedName in pg.order {
+            if let g = byName[orderedName], !g.hidden {
+                return g.now ?? g.name
+            }
+        }
+        if let first = pg.groups.first(where: { !$0.hidden }) {
+            return first.now ?? first.name
+        }
+        return "DIRECT"
+    }
+
+    // MARK: - 29 Concord MCP Tools Implementation
 
     private func executeTool(name: String, args: [String: Any]) async -> (String, Bool) {
         do {
@@ -474,6 +847,7 @@ final class TunnelMcpServer {
                     return ("Invalid mode: expected 'rule', 'global', or 'direct'", true)
                 }
                 let raw = try await ConcordCoreSession.shared.callRaw(method: "config.patch", paramsObject: ["mode": mode])
+                hostContext.didChangeRoutingMode(mode)
                 return (Self.prettyData(raw), false)
 
             case "concord_list_proxy_groups":
@@ -495,16 +869,17 @@ final class TunnelMcpServer {
                     method: "proxy.select",
                     paramsObject: ["group": group, "proxy": proxy]
                 )
+                hostContext.didSelectProxy(group, proxy)
                 return (Self.prettyData(raw), false)
 
             case "concord_test_proxy_delay":
-                guard let proxy = args["proxy"] as? String else {
+                guard let proxy = (args["proxy"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !proxy.isEmpty else {
                     return ("Missing required 'proxy'", true)
                 }
-                let timeout = (args["timeoutMs"] as? Int) ?? 5000
-                let url = ((args["url"] as? String)?.isEmpty == false)
-                    ? (args["url"] as! String)
-                    : "https://www.gstatic.com/generate_204"
+                let timeout = max(500, min(15000, (args["timeoutMs"] as? Int) ?? 5000))
+                let url = ((args["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? "https://www.gstatic.com/generate_204"
                 let raw = try await ConcordCoreSession.shared.callRaw(
                     method: "delay.test",
                     paramsObject: ["proxy": proxy, "url": url, "timeout": timeout]
@@ -514,7 +889,7 @@ final class TunnelMcpServer {
             case "concord_test_group_delays":
                 let groups: ConcordProxyGroups = try await ConcordCoreSession.shared.call(method: "proxy.groups")
                 let targetGroup = (args["group"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let timeout = (args["timeoutMs"] as? Int) ?? 5000
+                let timeout = max(500, min(15000, (args["timeoutMs"] as? Int) ?? 5000))
                 var targets: [(String, String)] = []
                 var seen = Set<String>()
 
@@ -532,9 +907,18 @@ final class TunnelMcpServer {
                     return ("No matching policy group or members found", true)
                 }
 
+                // Sliding-window bounded concurrency (`maxConcurrency = 8`) prevents 100+ simultaneous
+                // TLS handshakes from spiking PacketTunnel over iOS's 50 MB memory limit!
+                let maxConcurrency = 8
                 var results: [[String: Any]] = []
+                results.reserveCapacity(targets.count)
+
                 await withTaskGroup(of: (String, Int).self) { tg in
-                    for (member, url) in targets {
+                    var nextIndex = 0
+                    let initialCount = min(maxConcurrency, targets.count)
+                    while nextIndex < initialCount {
+                        let (member, url) = targets[nextIndex]
+                        nextIndex += 1
                         tg.addTask {
                             let res: ConcordDelayResult? = try? await ConcordCoreSession.shared.call(
                                 method: "delay.test",
@@ -543,10 +927,23 @@ final class TunnelMcpServer {
                             return (member, res?.value ?? -1)
                         }
                     }
-                    for await (member, ms) in tg {
+
+                    while let (member, ms) = await tg.next() {
                         results.append(["proxy": member, "delayMs": ms])
+                        if nextIndex < targets.count {
+                            let (nextMember, nextURL) = targets[nextIndex]
+                            nextIndex += 1
+                            tg.addTask {
+                                let res: ConcordDelayResult? = try? await ConcordCoreSession.shared.call(
+                                    method: "delay.test",
+                                    paramsObject: ["proxy": nextMember, "url": nextURL, "timeout": timeout]
+                                )
+                                return (nextMember, res?.value ?? -1)
+                            }
+                        }
                     }
                 }
+
                 results.sort { ($0["proxy"] as? String ?? "") < ($1["proxy"] as? String ?? "") }
                 return (Self.prettyJSON(["tested": results.count, "results": results]), false)
 
@@ -555,46 +952,54 @@ final class TunnelMcpServer {
                 return (Self.prettyData(raw), false)
 
             case "concord_update_provider":
-                guard let providerName = args["name"] as? String else {
+                guard let providerName = (args["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !providerName.isEmpty else {
                     return ("Missing required 'name'", true)
                 }
                 try await ConcordCoreSession.shared.callVoid(method: "provider.update", paramsObject: ["name": providerName])
                 return (Self.prettyJSON(["updated": providerName]), false)
 
             case "concord_get_traffic":
-                if (args["reset"] as? Bool) == true {
+                let didReset = (args["reset"] as? Bool) == true
+                if didReset {
                     try await ConcordCoreSession.shared.callVoid(method: "traffic.reset")
                 }
                 let snap = hostContext.snapshotProvider()
                 return (Self.prettyJSON([
                     "upBytesPerSec": snap.traffic.up,
                     "downBytesPerSec": snap.traffic.down,
-                    "totalUpBytes": snap.traffic.totalUp,
-                    "totalDownBytes": snap.traffic.totalDown
+                    "totalUpBytes": didReset ? 0 : snap.traffic.totalUp,
+                    "totalDownBytes": didReset ? 0 : snap.traffic.totalDown
                 ]), false)
 
             case "concord_list_connections":
-                let snap = hostContext.snapshotProvider()
+                let allConns = hostContext.allConnectionsProvider()
                 let filter = ((args["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let limit = max(1, min(200, (args["limit"] as? Int) ?? 50))
-                let matched = snap.activeConnections.filter { item in
-                    guard !filter.isEmpty else { return true }
-                    return item.displayTarget.localizedCaseInsensitiveContains(filter)
-                        || item.rule.localizedCaseInsensitiveContains(filter)
-                        || item.network.localizedCaseInsensitiveContains(filter)
-                        || item.chains.joined(separator: " ").localizedCaseInsensitiveContains(filter)
-                }
+                let matched = allConns.filter { $0.matchesSearchQuery(filter) }
                 let encoded = try JSONEncoder().encode(Array(matched.prefix(limit)))
                 return (Self.prettyData(encoded), false)
 
             case "concord_close_connections":
                 let closeAll = (args["all"] as? Bool) ?? false
+                var validIds: [UInt64] = []
+                if let rawIds = args["ids"] as? [Any] {
+                    for elem in rawIds {
+                        guard let parsed = Self.parseStrictInteger(elem), parsed >= 0 else {
+                            return ("Invalid connection ID in 'ids': expected non-negative integers", true)
+                        }
+                        validIds.append(UInt64(parsed))
+                    }
+                }
+                if !closeAll && validIds.isEmpty {
+                    return ("Specify 'all: true' or a non-empty 'ids' array of connection IDs", true)
+                }
                 var params: [String: Any] = ["all": closeAll]
-                if let ids = args["ids"] as? [NSNumber] {
-                    params["ids"] = ids.map(\.uint64Value)
+                if !validIds.isEmpty {
+                    params["ids"] = validIds
                 }
                 try await ConcordCoreSession.shared.callVoid(method: "connection.close", paramsObject: params)
-                return (Self.prettyJSON(["closed": true, "all": closeAll]), false)
+                return (Self.prettyJSON(["closed": true, "all": closeAll, "count": validIds.count]), false)
 
             case "concord_list_rules":
                 let raw = try await ConcordCoreSession.shared.callRaw(method: "rule.list")
@@ -616,10 +1021,19 @@ final class TunnelMcpServer {
                 return (Self.prettyData(raw), false)
 
             case "concord_dns_query":
-                guard let domain = args["name"] as? String, !domain.isEmpty else {
+                guard let rawDomain = args["name"] as? String else {
                     return ("Missing required 'name' (domain)", true)
                 }
-                let recordType = ((args["type"] as? String) ?? (args["qtype"] as? String) ?? "A").uppercased()
+                var domain = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+                if domain.contains("://"), let u = URL(string: domain), let h = u.host {
+                    domain = h
+                }
+                guard !domain.isEmpty else {
+                    return ("Missing required 'name' (domain)", true)
+                }
+                let recordType = ((args["type"] as? String) ?? (args["qtype"] as? String) ?? "A")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .uppercased()
                 let raw = try await ConcordCoreSession.shared.callRaw(
                     method: "dns.query",
                     paramsObject: ["name": domain, "qtype": recordType]
@@ -636,12 +1050,7 @@ final class TunnelMcpServer {
             case "concord_probe_outbound_ip":
                 var targetProxy = (args["proxy"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if targetProxy.isEmpty {
-                    if let pg: ConcordProxyGroups = try? await ConcordCoreSession.shared.call(method: "proxy.groups"),
-                       let first = pg.groups.first(where: { !$0.hidden }) {
-                        targetProxy = first.name
-                    } else {
-                        targetProxy = "DIRECT"
-                    }
+                    targetProxy = await resolvePrimaryDiagnosticPolicy()
                 }
                 let raw = try await ConcordCoreSession.shared.callRaw(
                     method: "probe.outboundIp",
@@ -667,11 +1076,7 @@ final class TunnelMcpServer {
                 let dnsMs = Int(Date().timeIntervalSince(dnsStart) * 1000)
                 let dnsObj = dnsRaw.flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [String: Any]()
 
-                var primaryPolicy = "DIRECT"
-                if let pg: ConcordProxyGroups = try? await ConcordCoreSession.shared.call(method: "proxy.groups"),
-                   let first = pg.groups.first(where: { !$0.hidden }) {
-                    primaryPolicy = first.now ?? first.name
-                }
+                let primaryPolicy = await resolvePrimaryDiagnosticPolicy()
                 let delayRes: ConcordDelayResult? = try? await ConcordCoreSession.shared.call(
                     method: "delay.test",
                     paramsObject: ["proxy": primaryPolicy, "url": "https://www.gstatic.com/generate_204", "timeout": 5000]
@@ -691,6 +1096,7 @@ final class TunnelMcpServer {
                     "memoryLimitMB": snap.memoryLimitMB,
                     "uptimeSeconds": snap.uptimeSeconds,
                     "openConnections": snap.openConnectionCount,
+                    "routingMode": hostContext.activeRoutingModeProvider(),
                     "dnsLookupMs": dnsMs,
                     "dnsResult": dnsObj,
                     "testedPolicy": primaryPolicy,
@@ -706,11 +1112,12 @@ final class TunnelMcpServer {
                     return (Self.prettyJSON(["cleared": true]), false)
                 }
                 let snap = hostContext.snapshotProvider()
-                let level = ((args["level"] as? String) ?? "").lowercased()
+                let rawLevel = ((args["level"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let targetLevel = rawLevel == "warn" ? "warning" : rawLevel
                 let query = ((args["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let limit = max(1, min(300, (args["limit"] as? Int) ?? 80))
+                let limit = max(1, min(250, (args["limit"] as? Int) ?? 80))
                 let logs = snap.recentLogs.filter { item in
-                    let okLevel = level.isEmpty || item.level.lowercased() == level
+                    let okLevel = targetLevel.isEmpty || item.normalizedLevel == targetLevel
                     let okQuery = query.isEmpty || item.text.localizedCaseInsensitiveContains(query)
                     return okLevel && okQuery
                 }
@@ -726,14 +1133,18 @@ final class TunnelMcpServer {
 
             case "concord_mitm_fetch_modules":
                 var params: [String: Any] = [:]
-                if let modName = args["name"] as? String, !modName.isEmpty {
+                if let modName = (args["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !modName.isEmpty {
                     params["name"] = modName
                 }
                 try await ConcordCoreSession.shared.callVoid(method: "mitm.fetchModule", paramsObject: params)
-                return (Self.prettyJSON(["fetched": true]), false)
+                return (Self.prettyJSON([
+                    "fetched": true,
+                    "note": "Engine managed module resources refreshed. For pre-cached remote scripts managed by the Concord iOS app, use the Modules screen to sync external script URLs."
+                ]), false)
 
             case "concord_mitm_run_script":
-                guard let scriptName = args["name"] as? String, !scriptName.isEmpty else {
+                guard let scriptName = (args["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !scriptName.isEmpty else {
                     return ("Missing required 'name' of cron/event/generic script", true)
                 }
                 let raw = try await ConcordCoreSession.shared.callRaw(
@@ -746,7 +1157,7 @@ final class TunnelMcpServer {
             case "concord_mitm_query_captures":
                 let limit = max(1, min(64, (args["limit"] as? Int) ?? 30))
                 var filter: [String: Any] = [:]
-                if let text = args["query"] as? String, !text.isEmpty {
+                if let text = (args["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
                     filter["text"] = text
                 }
                 let raw = try await ConcordCoreSession.shared.callRaw(
@@ -756,10 +1167,9 @@ final class TunnelMcpServer {
                 return (Self.prettyData(raw), false)
 
             case "concord_mitm_get_exchange":
-                guard let idNum = args["id"] as? NSNumber else {
-                    return ("Missing required integer 'id'", true)
+                guard let exId = Self.parseStrictInteger(args["id"]), exId >= 0 else {
+                    return ("Missing or invalid non-negative integer 'id'", true)
                 }
-                let exId = idNum.int64Value
                 let detailRaw = try await ConcordCoreSession.shared.callRaw(method: "mitm.exchange", paramsObject: ["id": exId])
                 let reqBody: ConcordMitmBodyResult? = try? await ConcordCoreSession.shared.call(method: "mitm.body", paramsObject: ["id": exId, "response": false])
                 let respBody: ConcordMitmBodyResult? = try? await ConcordCoreSession.shared.call(method: "mitm.body", paramsObject: ["id": exId, "response": true])
@@ -773,47 +1183,39 @@ final class TunnelMcpServer {
             case "concord_export_captures_har":
                 let limit = max(1, min(30, (args["limit"] as? Int) ?? 15))
                 var filter: [String: Any] = [:]
-                if let q = args["query"] as? String, !q.isEmpty {
+                if let q = (args["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
                     filter["text"] = q
                 }
                 let ans: ConcordMitmQueryAnswer = try await ConcordCoreSession.shared.call(
                     method: "mitm.query",
                     paramsObject: ["filter": filter, "limit": limit]
                 )
+
                 var entries: [[String: Any]] = []
+                let safeBudgetBytes = maxToolOutputBytes - 4096
                 for ex in ans.exchanges {
                     let detailRes: ConcordMitmExchangeResult? = try? await ConcordCoreSession.shared.call(
                         method: "mitm.exchange",
                         paramsObject: ["id": ex.id]
                     )
-                    let d = detailRes?.result
-                    let reqHeaders = (d?.requestHeader ?? [:]).flatMap { k, vals in vals.map { ["name": k, "value": $0] } }
-                    let respHeaders = (d?.responseHeader ?? [:]).flatMap { k, vals in vals.map { ["name": k, "value": $0] } }
-                    entries.append([
-                        "startedDateTime": ex.start,
-                        "time": ex.duration,
-                        "request": [
-                            "method": ex.method,
-                            "url": ex.url,
-                            "httpVersion": d?.proto ?? "HTTP/1.1",
-                            "headers": reqHeaders,
-                            "bodySize": ex.requestSize
-                        ],
-                        "response": [
-                            "status": ex.status,
-                            "httpVersion": d?.proto ?? "HTTP/1.1",
-                            "headers": respHeaders,
-                            "bodySize": ex.responseSize
-                        ]
-                    ])
+                    let entry = ConcordHarBuilder.buildEntry(
+                        summary: ex,
+                        detail: detailRes?.result,
+                        reqBody: nil,
+                        respBody: nil,
+                        includeBodies: false
+                    )
+                    var candidateEntries = entries
+                    candidateEntries.append(entry)
+                    let candidateDoc = ConcordHarBuilder.buildDocument(entries: candidateEntries, creatorName: "Concord iOS MCP")
+                    let candidateStr = Self.prettyJSON(candidateDoc)
+                    if candidateStr.utf8.count > safeBudgetBytes && !entries.isEmpty {
+                        break
+                    }
+                    entries.append(entry)
                 }
-                let har: [String: Any] = [
-                    "log": [
-                        "version": "1.2",
-                        "creator": ["name": "Concord iOS MCP", "version": "1.2.5"],
-                        "entries": entries
-                    ]
-                ]
+
+                let har = ConcordHarBuilder.buildDocument(entries: entries, creatorName: "Concord iOS MCP")
                 return (Self.prettyJSON(har), false)
 
             case "concord_tailscale_status":
@@ -824,7 +1226,8 @@ final class TunnelMcpServer {
                 return (Self.prettyData(raw), false)
 
             case "concord_tailscale_ping":
-                guard let addr = args["addr"] as? String, !addr.isEmpty else {
+                guard let addr = (args["addr"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !addr.isEmpty else {
                     return ("Missing required 'addr' (Tailnet peer IP)", true)
                 }
                 let timeoutMs = max(200, min(10000, (args["timeoutMs"] as? Int) ?? 3000))
@@ -861,7 +1264,7 @@ final class TunnelMcpServer {
         return String(data: data, encoding: .utf8) ?? "{}"
     }
 
-    // MARK: - 28 Tool Schema Definitions (with MCP 2025-06-18 `title` & `annotations`)
+    // MARK: - 29 Tool Schema Definitions (with MCP 2025-06-18 `title` & `annotations`)
 
     static let toolDefinitions: [[String: Any]] = [
         tool("concord_get_status", title: "Get Status", "Get overall tunnel status, physical memory footprint (against iOS 50 MB limit), traffic rates, active connection count, outbound mode, Tailscale IP, and MCP server info.", readOnly: true),
@@ -884,21 +1287,21 @@ final class TunnelMcpServer {
         tool("concord_test_proxy_delay", title: "Test Policy Delay", "Run a live URL latency test on a specific proxy node or policy group.", props: [
             "proxy": ["type": "string", "description": "Proxy node or group name"],
             "url": ["type": "string", "description": "Optional probe URL"],
-            "timeoutMs": ["type": "integer", "description": "Timeout in milliseconds (default: 5000)"]
+            "timeoutMs": ["type": "integer", "description": "Timeout in milliseconds (500..15000, default: 5000)"]
         ], required: ["proxy"], readOnly: true, openWorld: true),
-        tool("concord_test_group_delays", title: "Test Policy Group Delays", "Concurrently benchmark all policies in a specific policy group, or all visible policy groups when omitted.", props: [
+        tool("concord_test_group_delays", title: "Test Policy Group Delays", "Benchmark all policies in a specific policy group, or all visible policy groups when omitted, with bounded concurrency.", props: [
             "group": ["type": "string", "description": "Optional policy group name; omit to test all visible groups"],
-            "timeoutMs": ["type": "integer", "description": "Timeout in milliseconds (default: 5000)"]
+            "timeoutMs": ["type": "integer", "description": "Timeout in milliseconds (500..15000, default: 5000)"]
         ], readOnly: true, openWorld: true),
-        tool("concord_list_providers", title: "List External Providers", "List external proxy-providers configured in the active profile.", readOnly: true),
-        tool("concord_update_provider", title: "Update External Provider", "Fetch and reload an external proxy-provider by name.", props: [
-            "name": ["type": "string", "description": "Proxy provider name"]
+        tool("concord_list_providers", title: "List External Providers", "List external proxy and rule providers configured in the active profile.", readOnly: true),
+        tool("concord_update_provider", title: "Update External Provider", "Fetch and reload an external provider by name.", props: [
+            "name": ["type": "string", "description": "Provider name"]
         ], required: ["name"], readOnly: false, openWorld: true),
         tool("concord_get_traffic", title: "Get Traffic", "Read current upload/download rates and cumulative byte counters, optionally resetting totals.", props: [
             "reset": ["type": "boolean", "description": "Reset cumulative traffic counters"]
         ], readOnly: false),
         tool("concord_list_connections", title: "List Active Connections", "List active TCP/UDP connections passing through the tunnel with matched rule and proxy chains.", props: [
-            "query": ["type": "string", "description": "Optional substring filter on host, IP, rule, or chain"],
+            "query": ["type": "string", "description": "Optional substring filter on host, IP, rule, rulePayload, or chain"],
             "limit": ["type": "integer", "description": "Max items to return (1..200, default: 50)"]
         ], readOnly: true),
         tool("concord_close_connections", title: "Kill Connections", "Close specific active connections by ID or close all connections.", props: [
@@ -911,13 +1314,13 @@ final class TunnelMcpServer {
         ], readOnly: true),
         tool("concord_dns_query", title: "DNS Lookup", "Resolve a domain name through Concord's internal DNS engine.", props: [
             "name": ["type": "string", "description": "Domain name to resolve"],
-            "type": ["type": "string", "description": "DNS record type (A, AAAA, HTTPS, CNAME, TXT; default: A)"]
+            "type": ["type": "string", "description": "DNS record type (A, AAAA, HTTPS, SVCB, CNAME, TXT, MX, NS, SRV, PTR, SOA, CAA; default: A)"]
         ], required: ["name"], readOnly: true, openWorld: true),
         tool("concord_flush_dns", title: "Flush DNS Cache", "Clear Concord's DNS cache and optionally flush Fake-IP mappings.", props: [
             "flushFakeIp": ["type": "boolean", "description": "Also flush Fake-IP table (default: true)"]
         ], readOnly: false, idempotent: true),
         tool("concord_probe_outbound_ip", title: "Probe Outbound IP", "Probe the external public IPv4/IPv6 address, country, and ASN seen through an outbound policy.", props: [
-            "proxy": ["type": "string", "description": "Optional policy/proxy name; defaults to primary policy group"]
+            "proxy": ["type": "string", "description": "Optional policy/proxy name; defaults to active routing policy"]
         ], readOnly: true, openWorld: true),
         tool("concord_run_diagnostics", title: "Run Network Diagnostics", "Run an automated multi-step health check covering PacketTunnel memory, internal DNS latency, active policy latency, outbound IP, and Tailscale status.", readOnly: true, openWorld: true),
         tool("concord_get_logs", title: "Get Logs", "Read recent Concord engine logs buffered in PacketTunnel.", props: [
@@ -927,11 +1330,11 @@ final class TunnelMcpServer {
             "clear": ["type": "boolean", "description": "Clear log buffer"]
         ], readOnly: false),
         tool("concord_mitm_status", title: "Get MitM & Module Status", "Inspect MITM Root CA certificate status and active Surge/Loon/QX/Stash module statuses.", readOnly: true),
-        tool("concord_mitm_fetch_modules", title: "Fetch Module Scripts", "Re-download remote JavaScript resources referenced by installed Surge modules.", props: [
+        tool("concord_mitm_fetch_modules", title: "Fetch Module Scripts", "Re-download remote JavaScript resources managed by Concord's module runtime.", props: [
             "name": ["type": "string", "description": "Optional module engine key; omit to refresh all"]
         ], readOnly: false, openWorld: true),
         tool("concord_mitm_run_script", title: "Run Module Task Script", "Manually execute a Surge module cron, event, or generic/panel script (with $trigger='button') and return its output and console logs.", props: [
-            "name": ["type": "string", "description": "Script name declared in [Script], e.g. 'PO0W 面板'"]
+            "name": ["type": "string", "description": "Script name declared in [Script], e.g. '网络信息面板'"]
         ], required: ["name"], readOnly: false, openWorld: true),
         tool("concord_mitm_query_captures", title: "List Captured HTTP Requests", "Query recent HTTP/HTTPS exchanges captured by Concord MITM.", props: [
             "query": ["type": "string", "description": "Optional URL/host/method filter"],
@@ -940,7 +1343,7 @@ final class TunnelMcpServer {
         tool("concord_mitm_get_exchange", title: "Get Captured HTTP Exchange", "Inspect full request/response headers, rewrite actions, and decoded body previews of a captured MITM exchange.", props: [
             "id": ["type": "integer", "description": "Exchange ID from concord_mitm_query_captures"]
         ], required: ["id"], readOnly: true),
-        tool("concord_export_captures_har", title: "Export Captures as HAR", "Export captured HTTP/HTTPS exchanges in standard HAR 1.2 JSON format.", props: [
+        tool("concord_export_captures_har", title: "Export Captures as HAR", "Export captured HTTP/HTTPS exchanges in standard W3C HAR 1.2 JSON format.", props: [
             "query": ["type": "string", "description": "Optional URL/host filter"],
             "limit": ["type": "integer", "description": "Max entries to include (1..30, default: 15)"]
         ], readOnly: true),

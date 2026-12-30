@@ -1,13 +1,14 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Surge 6.11 `SGUModuleViewController`: Modules Manager with Category Filter Bar
+// MARK: - Modules Manager with Category Filter Bar
 
 struct ModulesManagerView: View {
     @EnvironmentObject private var store: ConcordStore
     @State private var showImportURLSheet = false
     @State private var showManualModuleSheet = false
     @State private var importURLString = ""
+    @State private var importInlineError: String?
     @State private var isImporting = false
     @State private var selectedCategory = "__all__"
 
@@ -32,6 +33,7 @@ struct ModulesManagerView: View {
                     HStack(spacing: 12) {
                         Button("从 URL 安装") {
                             importURLString = ""
+                            importInlineError = nil
                             showImportURLSheet = true
                         }
                         .buttonStyle(.borderedProminent)
@@ -59,13 +61,17 @@ struct ModulesManagerView: View {
                     }
 
                     List {
+                        if !store.mitmSettings.overrideProfileMitm {
+                            Section {
+                                Label("当前在「MitM」中关闭了客户端接管，已安装的模块不会注入配置。", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+
                         Section {
                             ForEach(filteredModules) { mod in
-                                NavigationLink {
-                                    ModuleDetailView(moduleId: mod.id)
-                                } label: {
-                                    moduleRow(mod)
-                                }
+                                moduleRow(mod)
                             }
                             .onDelete { offsets in
                                 let idsToDelete = offsets.map { filteredModules[$0].id }
@@ -85,6 +91,7 @@ struct ModulesManagerView: View {
                                     Button("刷新状态") {
                                         Task { await store.refreshModuleStatuses() }
                                     }
+                                    .buttonStyle(.borderless)
                                     .font(.caption)
                                 }
                             }
@@ -102,6 +109,7 @@ struct ModulesManagerView: View {
                 Menu {
                     Button {
                         importURLString = ""
+                        importInlineError = nil
                         showImportURLSheet = true
                     } label: {
                         Label("从 URL 安装模块 (.sgmodule)", systemImage: "link.badge.plus")
@@ -120,6 +128,7 @@ struct ModulesManagerView: View {
                         } label: {
                             Label("检查并更新所有模块", systemImage: "arrow.triangle.2.circlepath")
                         }
+                        .disabled(store.isBusy)
                     }
                 } label: {
                     Image(systemName: "plus.circle.fill")
@@ -142,69 +151,78 @@ struct ModulesManagerView: View {
         } label: {
             Text(title)
                 .font(.caption.weight(.semibold))
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .frame(minHeight: 34)
                 .background(active ? Color.indigo : Color(.secondarySystemGroupedBackground), in: Capsule())
                 .foregroundStyle(active ? .white : .primary)
         }
         .buttonStyle(.plain)
     }
 
+    /// Separates the detail navigation tap target from the trailing `Toggle` so tapping near the switch
+    /// never accidentally pushes `ModuleDetailView`, and routes via the parent `NavigationStack` path!
     private func moduleRow(_ mod: InstalledSurgeModule) -> some View {
         HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Text(mod.name)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
+            Button {
+                store.pushModuleDetail(mod.id)
+            } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(mod.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
 
-                    Text(mod.format.uppercased())
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.14), in: Capsule())
-                        .foregroundStyle(Color.accentColor)
-
-                    if let liveStatus = store.moduleStatuses[mod.engineKey], store.isConnected {
-                        Text(liveStatus.inForce ? "生效中" : (mod.enabled ? "受限" : "已停用"))
-                            .font(.system(size: 10, weight: .semibold))
+                        Text(mod.format.uppercased())
+                            .font(.caption2.monospaced().weight(.bold))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background((liveStatus.inForce ? Color.green : Color.orange).opacity(0.15), in: Capsule())
-                            .foregroundStyle(liveStatus.inForce ? .green : .orange)
-                    }
-                }
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                            .foregroundStyle(Color.accentColor)
 
-                if !mod.subtitle.isEmpty {
-                    Text(mod.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
+                        if let liveStatus = store.moduleStatuses[mod.engineKey], store.isConnected {
+                            Text(liveStatus.inForce ? "生效中" : (mod.enabled ? "受限" : "已停用"))
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background((liveStatus.inForce ? Color.green : Color.orange).opacity(0.15), in: Capsule())
+                                .foregroundStyle(liveStatus.inForce ? .green : .orange)
+                        }
+                    }
 
-                HStack(spacing: 10) {
-                    if mod.ruleCount > 0 {
-                        Label("\(mod.ruleCount) 规则", systemImage: "arrow.triangle.branch")
+                    if !mod.subtitle.isEmpty {
+                        Text(mod.subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
                     }
-                    if mod.rewriteCount > 0 {
-                        Label("\(mod.rewriteCount) 重写", systemImage: "arrow.left.arrow.right")
+
+                    HStack(spacing: 10) {
+                        if mod.ruleCount > 0 {
+                            Label("\(mod.ruleCount) 规则", systemImage: "arrow.triangle.branch")
+                        }
+                        if mod.rewriteCount > 0 {
+                            Label("\(mod.rewriteCount) 重写", systemImage: "arrow.left.arrow.right")
+                        }
+                        if mod.scriptCount > 0 {
+                            Label("\(mod.scriptCount) 脚本", systemImage: "curlybraces")
+                        }
+                        if !mod.declaredArguments.isEmpty {
+                            Label("\(mod.declaredArguments.count) 参数", systemImage: "slider.horizontal.3")
+                        }
+                        if mod.issueCount > 0 {
+                            Label("\(mod.issueCount) 提示", systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                        }
                     }
-                    if mod.scriptCount > 0 {
-                        Label("\(mod.scriptCount) 脚本", systemImage: "curlybraces")
-                    }
-                    if !mod.declaredArguments.isEmpty {
-                        Label("\(mod.declaredArguments.count) 参数", systemImage: "slider.horizontal.3")
-                    }
-                    if mod.issueCount > 0 {
-                        Label("\(mod.issueCount) 警告", systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                 }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-
-            Spacer(minLength: 4)
+            .buttonStyle(.plain)
 
             Toggle(
                 "启用 \(mod.name)",
@@ -216,6 +234,10 @@ struct ModulesManagerView: View {
                 )
             )
             .labelsHidden()
+
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.tertiary)
         }
         .padding(.vertical, 3)
     }
@@ -233,6 +255,15 @@ struct ModulesManagerView: View {
                 } footer: {
                     Text("支持 Surge (.sgmodule)、Loon (.plugin)、Quantumult X 片段及 Stash (.stoverride) 链接。")
                 }
+
+                if let importInlineError {
+                    Section("安装失败") {
+                        Label(importInlineError, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .textSelection(.enabled)
+                    }
+                }
             }
             .navigationTitle("安装模块")
             .navigationBarTitleDisplayMode(.inline)
@@ -242,15 +273,17 @@ struct ModulesManagerView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                         Task {
                             isImporting = true
+                            importInlineError = nil
                             defer { isImporting = false }
                             do {
                                 try await store.importModuleFromURL(importURLString)
                                 showImportURLSheet = false
                                 store.showBanner("模块已安装")
                             } catch {
-                                store.errorMessage = error.localizedDescription
+                                importInlineError = error.localizedDescription
                             }
                         }
                     } label: {
@@ -264,11 +297,11 @@ struct ModulesManagerView: View {
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
     }
 }
 
-// MARK: - Surge `SGUEditHTTPSViewController`: MitM & Root CA View
+// MARK: - MitM & Root CA View
 
 struct MitmConfigView: View {
     @EnvironmentObject private var store: ConcordStore
@@ -280,9 +313,8 @@ struct MitmConfigView: View {
             Section {
                 Toggle("由客户端接管 MitM 与模块合成", isOn: bindingAndReload(\.overrideProfileMitm))
                 if store.mitmSettings.overrideProfileMitm {
-                    Toggle("启用 MitM 解密引擎", isOn: bindingAndReload(\.enableMitm))
+                    Toggle("启用全局 MitM 解密引擎", isOn: bindingAndReload(\.enableMitm))
                     Toggle("解密 HTTPS (TLS)", isOn: bindingAndReload(\.decryptTLS))
-                        .disabled(!store.mitmSettings.enableMitm)
                     Toggle("支持客户端 HTTP/2 (h2)", isOn: bindingAndReload(\.enableH2))
                     Toggle("跳过服务端证书校验", isOn: bindingAndReload(\.skipServerCertVerify))
                     Toggle("捕获 HTTP 报文供查看器检索", isOn: bindingAndReload(\.enableCapture))
@@ -297,17 +329,24 @@ struct MitmConfigView: View {
             } header: {
                 Text("MitM 引擎")
             } footer: {
-                Text("隐藏 *.apple.com 与 *.icloud.com 仅在「最近的请求」捕获结果中过滤噪声，不会影响出站路由或模块规则。")
+                Text("当启用包含 [MITM] hostname 的模块且「解密 HTTPS (TLS)」打开时，模块声明的域名也会自动解密重写。")
             }
 
             Section {
                 if let cert = store.caCertificate {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Image(systemName: "checkmark.seal.fill")
-                                .foregroundStyle(.green)
+                            Image(systemName: store.isCaTrustedBySystem ? "checkmark.seal.fill" : "exclamationmark.shield.fill")
+                                .foregroundStyle(store.isCaTrustedBySystem ? .green : .orange)
                             Text(cert.subject)
                                 .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Text(store.isCaTrustedBySystem ? "系统已信任" : "待开启信任")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background((store.isCaTrustedBySystem ? Color.green : Color.orange).opacity(0.15), in: Capsule())
+                                .foregroundStyle(store.isCaTrustedBySystem ? .green : .orange)
                         }
                         Text("SHA-256 指纹：\(cert.fingerprint)")
                             .font(.caption2.monospaced())
@@ -322,7 +361,7 @@ struct MitmConfigView: View {
                     Button {
                         Task { await store.installMitmProfileViaSafari() }
                     } label: {
-                        Label("安装新的 CA 证书描述文件 (Safari)", systemImage: "safari.fill")
+                        Label("安装 CA 证书描述文件 (Safari)", systemImage: "safari.fill")
                             .fontWeight(.medium)
                     }
 
@@ -358,16 +397,16 @@ struct MitmConfigView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                appendPendingHostname(silentIfEmpty: true)
+                            }
 
                         Button("添加") {
-                            let clean = newHostname.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !clean.isEmpty else { return }
-                            if !store.mitmSettings.hostnames.contains(clean) {
-                                store.mitmSettings.hostnames.append(clean)
-                                newHostname = ""
-                                Task { await store.hotReloadTunnelIfConnected() }
-                            }
+                            appendPendingHostname(silentIfEmpty: false)
                         }
+                        .buttonStyle(.borderless)
+                        .fontWeight(.semibold)
                         .disabled(newHostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
 
@@ -392,8 +431,17 @@ struct MitmConfigView: View {
                 }
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("MitM")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            store.refreshSystemCATrustState()
+        }
+        .onDisappear {
+            if !newHostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                appendPendingHostname(silentIfEmpty: true)
+            }
+        }
         .confirmationDialog(
             "重新生成 MitM CA 根证书？",
             isPresented: $showRotateCAConfirm,
@@ -406,6 +454,21 @@ struct MitmConfigView: View {
         } message: {
             Text("生成新根证书后，必须重新在 iOS 系统安装描述文件并开启完全信任。")
         }
+    }
+
+    private func appendPendingHostname(silentIfEmpty: Bool) {
+        let clean = newHostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        if store.mitmSettings.hostnames.contains(clean) {
+            newHostname = ""
+            if !silentIfEmpty {
+                store.showBanner("主机名「\(clean)」已在列表中")
+            }
+            return
+        }
+        store.mitmSettings.hostnames.append(clean)
+        newHostname = ""
+        Task { await store.hotReloadTunnelIfConnected() }
     }
 
     private func bindingAndReload(_ keyPath: WritableKeyPath<ManagedMitmSettings, Bool>) -> Binding<Bool> {
@@ -431,6 +494,7 @@ struct ModuleDetailView: View {
     @State private var showResetArgsConfirm = false
     @State private var showSourceEditor = false
     @State private var inspectionIssues: [ConcordMitmIssue] = []
+    @State private var ignoredLineNumbers: [Int] = []
     @State private var lastScriptLogs: [String] = []
 
     private var module: InstalledSurgeModule? {
@@ -512,11 +576,12 @@ struct ModuleDetailView: View {
                                         Toggle(
                                             "启用此选项",
                                             isOn: Binding(
-                                                get: { currentVal.lowercased() == "true" || currentVal == "1" },
+                                                get: {
+                                                    let clean = currentVal.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")).lowercased()
+                                                    return clean == "true"
+                                                },
                                                 set: { on in
-                                                    draftArguments[arg.name] = (arg.defaultValue == "1" || arg.defaultValue == "0")
-                                                        ? (on ? "1" : "0")
-                                                        : (on ? "true" : "false")
+                                                    draftArguments[arg.name] = on ? "true" : "false"
                                                 }
                                             )
                                         )
@@ -569,7 +634,7 @@ struct ModuleDetailView: View {
                         } header: {
                             Text("编辑参数 (#!arguments)")
                         } footer: {
-                            Text("修改后点击「保存并应用参数」（或直接返回上一页）即自动落盘并热重载至运行中的隧道。")
+                            Text("修改后点击「保存并应用参数」（或直接返回上一页）即自动落盘并热重载至运行中的 VPN 隧道。")
                         }
                     }
 
@@ -607,10 +672,12 @@ struct ModuleDetailView: View {
                                             } else {
                                                 Label("刷新面板", systemImage: "arrow.clockwise")
                                                     .font(.caption.weight(.semibold))
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 6)
+                                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
                                             }
                                         }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
+                                        .buttonStyle(.borderless)
                                         .disabled(!store.isConnected || !mod.enabled || isRunning)
                                     }
 
@@ -654,10 +721,16 @@ struct ModuleDetailView: View {
                                         } else {
                                             Label("立即运行", systemImage: "play.fill")
                                                 .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 11)
+                                                .padding(.vertical, 6)
+                                                .background(
+                                                    (!store.isConnected || !mod.enabled) ? Color.secondary.opacity(0.35) : Color.accentColor,
+                                                    in: Capsule()
+                                                )
                                         }
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
+                                    .buttonStyle(.borderless)
                                     .disabled(!store.isConnected || !mod.enabled || isRunning)
                                 }
                             }
@@ -675,7 +748,7 @@ struct ModuleDetailView: View {
                                 .padding(.vertical, 2)
                             }
                         } header: {
-                            Text("Surge 面板与任务脚本")
+                            Text("面板与任务脚本")
                         } footer: {
                             Text(store.isConnected
                                  ? "点击「刷新面板」或「立即运行」将在隧道内实时执行脚本（自动识别蜂窝 pdp_ip0 与 Wi-Fi en0 网络环境）。"
@@ -701,18 +774,23 @@ struct ModuleDetailView: View {
                         }
                     }
 
-                    if !inspectionIssues.isEmpty {
-                        Section("静态诊断 (\(inspectionIssues.count))") {
+                    if !inspectionIssues.isEmpty || !ignoredLineNumbers.isEmpty {
+                        Section("静态诊断 (\(inspectionIssues.count + (ignoredLineNumbers.isEmpty ? 0 : 1)))") {
                             ForEach(inspectionIssues) { issue in
                                 VStack(alignment: .leading, spacing: 3) {
                                     if let line = issue.index {
-                                        Text("第 \(line) 行")
+                                        Text("第 \(line) 行\(issue.kind.map { " · \($0)" } ?? "")")
                                             .font(.caption2.monospaced().weight(.semibold))
                                             .foregroundStyle(.orange)
                                     }
-                                    Text(issue.message ?? issue.detail ?? issue.text ?? "未知问题")
+                                    Text(issue.message ?? "语法或兼容提示")
                                         .font(.caption)
                                 }
+                            }
+                            if !ignoredLineNumbers.isEmpty {
+                                Text("已按平台条件忽略第 \(ignoredLineNumbers.map(String.init).joined(separator: ", ")) 行")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }
@@ -721,10 +799,11 @@ struct ModuleDetailView: View {
                         Button {
                             showSourceEditor = true
                         } label: {
-                            Label("编辑内容", systemImage: "chevron.left.forwardslash.chevron.right")
+                            Label("编辑模块源码", systemImage: "chevron.left.forwardslash.chevron.right")
                         }
                     }
                 }
+                .scrollDismissesKeyboard(.interactively)
                 .navigationTitle(mod.name)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -736,6 +815,12 @@ struct ModuleDetailView: View {
                             }
                             .fontWeight(.bold)
                             .disabled(isSavingArguments)
+                        }
+                    }
+                    ToolbarItemGroup(placement: .keyboard) {
+                        Spacer()
+                        Button("完成") {
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                         }
                     }
                 }
@@ -803,7 +888,7 @@ struct ModuleDetailView: View {
     }
 
     private func isBooleanLike(_ val: String) -> Bool {
-        let lower = val.lowercased()
+        let lower = val.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")).lowercased()
         return lower == "true" || lower == "false"
     }
 
@@ -861,7 +946,12 @@ struct ModuleDetailView: View {
 
     private func reloadIssues(for mod: InstalledSurgeModule) async {
         if let view = try? await store.inspectModuleText(mod.rawText, arguments: mod.arguments) {
-            inspectionIssues = view.issues.values.flatMap { $0 }
+            var combined = view.issues.values.flatMap { $0 }
+            if let offIssues = view.off {
+                combined.append(contentsOf: offIssues)
+            }
+            inspectionIssues = combined
+            ignoredLineNumbers = (view.ignored ?? []).compactMap(\.index)
         }
     }
 }
@@ -875,7 +965,14 @@ struct ModuleEditorSheet: View {
     @State private var name: String = ""
     @State private var sourceURL: String = ""
     @State private var rawText: String = ""
+    @State private var initialSnapshot: (name: String, url: String, raw: String) = ("", "", "")
+    @State private var showDiscardConfirm = false
     @State private var previewSummary: String?
+    @State private var inlineSaveError: String?
+
+    private var isDirty: Bool {
+        name != initialSnapshot.name || sourceURL != initialSnapshot.url || rawText != initialSnapshot.raw
+    }
 
     var body: some View {
         NavigationStack {
@@ -899,8 +996,10 @@ struct ModuleEditorSheet: View {
                         Text("模块源码")
                         Spacer()
                         Button("预检语法") {
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                             Task { await runPreview() }
                         }
+                        .buttonStyle(.borderless)
                         .font(.caption.weight(.semibold))
                     }
                 } footer: {
@@ -909,16 +1008,34 @@ struct ModuleEditorSheet: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+
+                if let inlineSaveError {
+                    Section("保存失败") {
+                        Label(inlineSaveError, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
             }
+            .scrollDismissesKeyboard(.interactively)
+            .interactiveDismissDisabled(isDirty)
             .navigationTitle(existingModule == nil ? "新建模块" : "编辑模块")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") {
+                        if isDirty {
+                            showDiscardConfirm = true
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                         Task {
+                            inlineSaveError = nil
                             do {
                                 let cleanURL = sourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
                                 try await store.saveOrUpdateModule(
@@ -930,46 +1047,68 @@ struct ModuleEditorSheet: View {
                                 )
                                 dismiss()
                             } catch {
-                                store.errorMessage = "解析保存模块失败：\(error.localizedDescription)"
+                                inlineSaveError = error.localizedDescription
                             }
                         }
                     }
                     .disabled(rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("收起键盘") {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    }
+                }
+            }
+            .confirmationDialog(
+                "放弃未保存的模块修改？",
+                isPresented: $showDiscardConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("放弃修改", role: .destructive) {
+                    dismiss()
+                }
+                Button("继续编辑", role: .cancel) {}
             }
             .onAppear {
-                if let mod = existingModule {
-                    name = mod.name
-                    sourceURL = mod.sourceURL ?? ""
-                    rawText = mod.rawText
-                } else if rawText.isEmpty {
-                    rawText = """
-                    #!name=自定义模块
-                    #!desc=演示 URL 重写与 MITM Hostname
+                if initialSnapshot.raw.isEmpty {
+                    if let mod = existingModule {
+                        name = mod.name
+                        sourceURL = mod.sourceURL ?? ""
+                        rawText = mod.rawText
+                    } else {
+                        name = ""
+                        sourceURL = ""
+                        rawText = """
+                        #!name=自定义模块
+                        #!desc=演示 URL 重写与 MITM Hostname
 
-                    [URL Rewrite]
-                    ^https?://example\\.com/old https://example.com/new 302
+                        [URL Rewrite]
+                        ^https?://example\\.com/old https://example.com/new 302
 
-                    [MITM]
-                    hostname = %APPEND% example.com
-                    """
+                        [MITM]
+                        hostname = %APPEND% example.com
+                        """
+                    }
+                    initialSnapshot = (name, sourceURL, rawText)
                 }
             }
         }
     }
 
     private func runPreview() async {
+        inlineSaveError = nil
         do {
             let view = try await store.inspectModuleText(rawText)
-            let issues = view.issues.values.reduce(0) { $0 + $1.count }
-            previewSummary = "格式：\(view.format.uppercased()) · 名称：\(view.meta.name ?? "未声明") · 参数 \(view.arguments.count) · 脚本 \(view.declaredScripts.count) · 警告 \(issues)"
+            let issues = view.issues.values.reduce(0) { $0 + $1.count } + (view.off?.count ?? 0)
+            previewSummary = "格式：\(view.format.uppercased()) · 名称：\(view.meta.name ?? "未声明") · 参数 \(view.arguments.count) · 脚本 \(view.declaredScripts.count) · 提示 \(issues)"
         } catch {
             previewSummary = "解析失败：\(error.localizedDescription)"
         }
     }
 }
 
-// MARK: - Surge 6.11 `SGURequestDetailBaseViewController`: Segmented Request Inspector + Copy as cURL
+// MARK: - Segmented Request Inspector + Shell-Safe Copy as cURL
 
 struct MitmExchangeDetailSheet: View {
     @EnvironmentObject private var store: ConcordStore
@@ -1015,7 +1154,7 @@ struct MitmExchangeDetailSheet: View {
 
                     if loading {
                         Section {
-                            HStack {
+                            HStack(spacing: 10) {
                                 ProgressView()
                                 Text("正在读取解密报文…")
                                     .font(.footnote)
@@ -1037,9 +1176,10 @@ struct MitmExchangeDetailSheet: View {
                         } label: {
                             Label("复制为 cURL 命令", systemImage: "terminal")
                         }
+                        .disabled(loading)
 
                         Button {
-                            UIPasteboard.general.string = summary.url
+                            UIPasteboard.general.string = detail?.url ?? summary.url
                             store.showBanner("已复制 URL")
                         } label: {
                             Label("复制请求 URL", systemImage: "link")
@@ -1062,6 +1202,7 @@ struct MitmExchangeDetailSheet: View {
                 loading = false
             }
         }
+        .concordToastOverlay(bottomOffset: 24)
     }
 
     @ViewBuilder
@@ -1071,12 +1212,12 @@ struct MitmExchangeDetailSheet: View {
                 Text("URL")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text(summary.url)
+                Text(detail?.url ?? summary.url)
                     .font(.caption.monospaced())
                     .textSelection(.enabled)
             }
 
-            if let orig = detail?.originalUrl, !orig.isEmpty, orig != summary.url {
+            if let orig = detail?.originalUrl, !orig.isEmpty, orig != (detail?.url ?? summary.url) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("重写前原始 URL")
                         .font(.caption)
@@ -1112,9 +1253,10 @@ struct MitmExchangeDetailSheet: View {
                 UIPasteboard.general.string = cmd
                 store.showBanner("已复制 cURL 命令到剪贴板")
             } label: {
-                Label("复制为 cURL 命令", systemImage: "terminal.fill")
+                Label(loading ? "正在加载完整 Header 与请求体…" : "复制为 cURL 命令", systemImage: "terminal.fill")
                     .fontWeight(.medium)
             }
+            .disabled(loading)
         }
     }
 

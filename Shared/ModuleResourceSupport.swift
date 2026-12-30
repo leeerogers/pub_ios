@@ -26,46 +26,78 @@ struct SurgeModuleTaskScriptDef: Identifiable, Equatable {
     let scriptPath: String
 }
 
+struct ModuleRemoteResourceSpec: Equatable {
+    let url: String
+    let isJavaScript: Bool
+}
+
 struct PhysicalNetworkSnapshot: Equatable {
     var kind: String // "cellular", "wifi", "wired", "other"
     var ipv4Interface: String?
     var ipv4Address: String?
     var ipv6Interface: String?
     var ipv6Address: String?
+
+    var digestComment: String {
+        "# concord-net-env: \(kind)|\(ipv4Interface ?? "-")|\(ipv4Address ?? "-")|\(ipv6Interface ?? "-")|\(ipv6Address ?? "-")"
+    }
 }
 
 /// Shared helper used by both `Concord.app` and `PacketTunnel.appex` to:
 /// 1. Extract and pre-download remote module resources (`script-path`, `jq-path`, `map-local` data URLs)
-///    with automatic GitHub Raw -> jsDelivr Cloudflare/Fastly CDN fallback for mainland direct networks.
+///    with safe public GitHub Raw -> jsDelivr CDN fallback.
 /// 2. Seed Concord's managed resource index (`mitm/module-resources.json` + `mitm/resources/managed/<sha256>.ext`)
 ///    so `mitm.readModule` validates modules cleanly offline with zero "has not been downloaded" warnings.
-/// 3. Write attached scripts into `PacketTunnel`'s `mitm/resources/` with a live Surge `$network` shim
-///    (`pdp_ip0` vs `en0`), enabling modules like `po0w.sgmodule` to accurately distinguish Cellular vs Wi-Fi.
+/// 3. Write attached scripts into `PacketTunnel`'s `mitm/resources/` with a live Surge `$network` polyfill
+///    (`pdp_ip0` vs `en0`), enabling network-aware Surge/Loon modules to distinguish Cellular vs Wi-Fi accurately.
 enum ModuleResourceSupport {
     // MARK: - Remote Resource URL Extraction & Parsing
 
-    static func extractRemoteResourceURLs(from rawText: String) -> [String] {
-        var urls: [String] = []
-        var seen = Set<String>()
+    static func extractRemoteResources(from rawText: String) -> [ModuleRemoteResourceSpec] {
+        var specs: [ModuleRemoteResourceSpec] = []
+        var indexByURL: [String: Int] = [:]
+
+        let normalized = ProfileComposer.normalizeRawText(rawText)
+        let activeLines = normalized
+            .components(separatedBy: "\n")
+            .filter { line in
+                let t = line.trimmingCharacters(in: .whitespaces)
+                return !t.isEmpty && !t.hasPrefix("#") && !t.hasPrefix("//") && !t.hasPrefix(";")
+            }
+            .joined(separator: "\n")
 
         let patterns = [
-            #"(?:script-path|jq-path)\s*=\s*"([^"]+)""#,
-            #"(?:script-path|jq-path)\s*=\s*([^,\s"']+)"#
+            #"(script-path|jq-path|mock-data|data)\s*=\s*"([^"]+)""#,
+            #"(script-path|jq-path|mock-data|data)\s*=\s*'([^']+)'"#,
+            #"(script-path|jq-path|mock-data|data)\s*=\s*([^,\s"']+)"#
         ]
 
         for pat in patterns {
             guard let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { continue }
-            let nsRange = NSRange(rawText.startIndex..<rawText.endIndex, in: rawText)
-            for match in regex.matches(in: rawText, options: [], range: nsRange) {
-                guard match.numberOfRanges >= 2,
-                      let r = Range(match.range(at: 1), in: rawText) else { continue }
-                let candidate = rawText[r].trimmingCharacters(in: .whitespacesAndNewlines)
-                if isHTTPURL(candidate), seen.insert(candidate).inserted {
-                    urls.append(candidate)
+            let nsRange = NSRange(activeLines.startIndex..<activeLines.endIndex, in: activeLines)
+            for match in regex.matches(in: activeLines, options: [], range: nsRange) {
+                guard match.numberOfRanges >= 3,
+                      let keyRange = Range(match.range(at: 1), in: activeLines),
+                      let urlRange = Range(match.range(at: 2), in: activeLines) else { continue }
+                let key = activeLines[keyRange].lowercased()
+                let candidate = activeLines[urlRange].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard isHTTPURL(candidate) else { continue }
+                let isJS = (key == "script-path")
+                if let existingIdx = indexByURL[candidate] {
+                    if isJS && !specs[existingIdx].isJavaScript {
+                        specs[existingIdx] = ModuleRemoteResourceSpec(url: candidate, isJavaScript: true)
+                    }
+                } else {
+                    indexByURL[candidate] = specs.count
+                    specs.append(ModuleRemoteResourceSpec(url: candidate, isJavaScript: isJS))
                 }
             }
         }
-        return urls
+        return specs
+    }
+
+    static func extractRemoteResourceURLs(from rawText: String) -> [String] {
+        extractRemoteResources(from: rawText).map(\.url)
     }
 
     static func parsePanelsAndTaskScripts(for mod: InstalledSurgeModule) -> (
@@ -76,8 +108,13 @@ enum ModuleResourceSupport {
         var scripts: [SurgeModuleTaskScriptDef] = []
         var currentSection = ""
 
-        let normalized = mod.rawText.replacingOccurrences(of: "\r\n", with: "\n")
-        for rawLine in normalized.components(separatedBy: "\n") {
+        var effectiveArgs = mod.arguments
+        for decl in mod.declaredArguments where effectiveArgs[decl.name] == nil {
+            effectiveArgs[decl.name] = decl.defaultValue
+        }
+
+        let expandedText = expandModulePlaceholders(ProfileComposer.normalizeRawText(mod.rawText), arguments: effectiveArgs)
+        for rawLine in expandedText.components(separatedBy: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") || line.hasPrefix(";") {
                 continue
@@ -88,32 +125,8 @@ enum ModuleResourceSupport {
             }
 
             if currentSection == "script" {
-                guard let eqIdx = line.firstIndex(of: "=") else { continue }
-                let name = line[..<eqIdx].trimmingCharacters(in: .whitespaces)
-                let rhs = String(line[line.index(after: eqIdx)...])
-                let kv = parseSurgeKeyValues(rhs)
-                let kind = (kv["type"] ?? "").lowercased()
-                guard kind == "generic" || kind == "event" || kind == "cron" else { continue }
-                let scriptPath = kv["script-path"] ?? ""
-                let detail: String
-                switch kind {
-                case "event":
-                    detail = "事件触发 (\(kv["event-name"] ?? "network-changed"))"
-                case "cron":
-                    detail = "定时任务 (\(kv["cronexp"] ?? "* * * * *"))"
-                default:
-                    detail = "通用 / 面板脚本 (generic)"
-                }
-                if !name.isEmpty {
-                    scripts.append(
-                        SurgeModuleTaskScriptDef(
-                            moduleEngineKey: mod.engineKey,
-                            name: name,
-                            kind: kind,
-                            detail: detail,
-                            scriptPath: scriptPath
-                        )
-                    )
+                if let parsedScript = parseScriptLine(line, moduleEngineKey: mod.engineKey) {
+                    scripts.append(parsedScript)
                 }
             } else if currentSection == "panel" {
                 guard let eqIdx = line.firstIndex(of: "=") else { continue }
@@ -143,93 +156,235 @@ enum ModuleResourceSupport {
         return (panels, scripts)
     }
 
-    private static func parseSurgeKeyValues(_ text: String) -> [String: String] {
-        var result: [String: String] = [:]
-        var tokens: [String] = []
-        var current = ""
-        var inQuotes = false
-        var quoteChar: Character = "\""
+    private static func expandModulePlaceholders(_ text: String, arguments: [String: String]) -> String {
+        guard !arguments.isEmpty, text.contains("{{{") else { return text }
+        var out = text
+        for (key, value) in arguments where !key.isEmpty {
+            out = out.replacingOccurrences(of: "{{{\(key)}}}", with: value)
+        }
+        return out
+    }
 
-        for ch in text {
-            if inQuotes {
-                if ch == quoteChar {
-                    inQuotes = false
-                } else {
-                    current.append(ch)
+    private static func parseScriptLine(_ line: String, moduleEngineKey: String) -> SurgeModuleTaskScriptDef? {
+        let lower = line.lowercased()
+        // Support Loon `.plugin` task script syntax:
+        // - `cron "0 8 * * *" script-path=..., tag=每日签到`
+        // - `network-changed script-path=..., tag=网络切换`
+        // - `generic script-path=..., tag=面板脚本`
+        if lower.hasPrefix("cron ") || lower.hasPrefix("network-changed ") || lower.hasPrefix("generic ") {
+            if lower.hasPrefix("cron ") {
+                let rest = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                var cronExp = "* * * * *"
+                var kvPart = rest
+                if rest.hasPrefix("\"") || rest.hasPrefix("'") {
+                    let q = rest.first!
+                    if let closeIdx = rest.dropFirst().firstIndex(of: q) {
+                        cronExp = String(rest[rest.index(after: rest.startIndex)..<closeIdx])
+                        kvPart = String(rest[rest.index(after: closeIdx)...]).trimmingCharacters(in: .whitespaces)
+                    }
                 }
-            } else if ch == "\"" || ch == "'" {
-                inQuotes = true
-                quoteChar = ch
-            } else if ch == "," {
-                tokens.append(current)
-                current = ""
+                let kv = parseSurgeKeyValues(kvPart)
+                let name = (kv["tag"] ?? "").trimmingCharacters(in: .whitespaces)
+                guard !name.isEmpty else { return nil }
+                return SurgeModuleTaskScriptDef(
+                    moduleEngineKey: moduleEngineKey,
+                    name: name,
+                    kind: "cron",
+                    detail: "定时任务 (\(cronExp))",
+                    scriptPath: kv["script-path"] ?? ""
+                )
+            } else if lower.hasPrefix("network-changed ") {
+                let kvPart = String(line.dropFirst("network-changed ".count))
+                let kv = parseSurgeKeyValues(kvPart)
+                let name = (kv["tag"] ?? "network-changed").trimmingCharacters(in: .whitespaces)
+                return SurgeModuleTaskScriptDef(
+                    moduleEngineKey: moduleEngineKey,
+                    name: name,
+                    kind: "event",
+                    detail: "事件触发 (network-changed)",
+                    scriptPath: kv["script-path"] ?? ""
+                )
             } else {
-                current.append(ch)
+                let kvPart = String(line.dropFirst("generic ".count))
+                let kv = parseSurgeKeyValues(kvPart)
+                let name = (kv["tag"] ?? "").trimmingCharacters(in: .whitespaces)
+                guard !name.isEmpty else { return nil }
+                return SurgeModuleTaskScriptDef(
+                    moduleEngineKey: moduleEngineKey,
+                    name: name,
+                    kind: "generic",
+                    detail: "通用 / 面板脚本 (generic)",
+                    scriptPath: kv["script-path"] ?? ""
+                )
             }
         }
-        if !current.isEmpty {
-            tokens.append(current)
-        }
 
-        for token in tokens {
-            guard let eq = token.firstIndex(of: "=") else { continue }
-            let k = token[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
-            let v = token[token.index(after: eq)...]
-                .trimmingCharacters(in: .whitespaces)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-            if !k.isEmpty {
-                result[k] = v
+        // Standard Surge `[Script]` syntax: `Name = type=cron, cronexp="...", script-path=...`
+        guard let eqIdx = line.firstIndex(of: "=") else { return nil }
+        let name = line[..<eqIdx].trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return nil }
+        let rhs = String(line[line.index(after: eqIdx)...])
+        let kv = parseSurgeKeyValues(rhs)
+        let kind = (kv["type"] ?? "").lowercased()
+        guard kind == "generic" || kind == "event" || kind == "cron" else { return nil }
+        let scriptPath = kv["script-path"] ?? ""
+        let detail: String
+        switch kind {
+        case "event":
+            detail = "事件触发 (\(kv["event-name"] ?? "network-changed"))"
+        case "cron":
+            detail = "定时任务 (\(kv["cronexp"] ?? "* * * * *"))"
+        default:
+            detail = "通用 / 面板脚本 (generic)"
+        }
+        return SurgeModuleTaskScriptDef(
+            moduleEngineKey: moduleEngineKey,
+            name: name,
+            kind: kind,
+            detail: detail,
+            scriptPath: scriptPath
+        )
+    }
+
+    private static func parseSurgeKeyValues(_ text: String) -> [String: String] {
+        var result: [String: String] = [:]
+        var idx = text.startIndex
+        let end = text.endIndex
+
+        while idx < end {
+            while idx < end && (text[idx] == " " || text[idx] == "\t" || text[idx] == ",") {
+                idx = text.index(after: idx)
+            }
+            guard idx < end else { break }
+
+            let keyStart = idx
+            while idx < end && text[idx] != "=" && text[idx] != "," {
+                idx = text.index(after: idx)
+            }
+            guard idx < end, text[idx] == "=" else {
+                while idx < end && text[idx] != "," {
+                    idx = text.index(after: idx)
+                }
+                continue
+            }
+
+            let key = text[keyStart..<idx].trimmingCharacters(in: .whitespaces).lowercased()
+            idx = text.index(after: idx) // skip '='
+            while idx < end && (text[idx] == " " || text[idx] == "\t") {
+                idx = text.index(after: idx)
+            }
+
+            var value = ""
+            if idx < end && (text[idx] == "\"" || text[idx] == "'") {
+                let quote = text[idx]
+                idx = text.index(after: idx)
+                var escaped = false
+                while idx < end {
+                    let ch = text[idx]
+                    if escaped {
+                        value.append(ch)
+                        escaped = false
+                    } else if ch == "\\" {
+                        escaped = true
+                    } else if ch == quote {
+                        idx = text.index(after: idx)
+                        break
+                    } else {
+                        value.append(ch)
+                    }
+                    idx = text.index(after: idx)
+                }
+                while idx < end && text[idx] != "," {
+                    idx = text.index(after: idx)
+                }
+            } else {
+                let valStart = idx
+                while idx < end && text[idx] != "," {
+                    idx = text.index(after: idx)
+                }
+                value = text[valStart..<idx].trimmingCharacters(in: .whitespaces)
+            }
+
+            if !key.isEmpty {
+                result[key] = value
             }
         }
         return result
     }
 
-    // MARK: - Mirror-Resilient UTF-8 Downloader (GitHub Raw -> jsDelivr CDN Fallback)
+    // MARK: - Mirror-Resilient UTF-8 Downloader (Public GitHub Raw -> jsDelivr CDN Fallback)
 
     static func candidateMirrorURLs(for originalURLString: String) -> [URL] {
         let trimmed = originalURLString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let primary = URL(string: trimmed) else { return [] }
+        guard let primary = URL(string: trimmed),
+              let comps = URLComponents(string: trimmed) else { return [] }
         var list: [URL] = [primary]
 
-        // Map https://raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>
-        // or https://github.com/<owner>/<repo>/raw/<branch>/<path>
-        // to testingcf.jsdelivr.net and fastly.jsdelivr.net mirrors.
-        if let host = primary.host?.lowercased() {
-            let comps = primary.pathComponents.filter { $0 != "/" }
-            if host == "raw.githubusercontent.com", comps.count >= 4 {
-                let owner = comps[0]
-                let repo = comps[1]
-                let branch = comps[2]
-                let rest = comps.dropFirst(3).joined(separator: "/")
-                for cdn in ["https://testingcf.jsdelivr.net", "https://fastly.jsdelivr.net"] {
-                    if let mirror = URL(string: "\(cdn)/gh/\(owner)/\(repo)@\(branch)/\(rest)") {
-                        list.append(mirror)
-                    }
-                }
-            } else if host == "github.com", comps.count >= 5, comps[2] == "raw" {
-                let owner = comps[0]
-                let repo = comps[1]
-                let branch = comps[3]
-                let rest = comps.dropFirst(4).joined(separator: "/")
-                for cdn in ["https://testingcf.jsdelivr.net", "https://fastly.jsdelivr.net"] {
-                    if let mirror = URL(string: "\(cdn)/gh/\(owner)/\(repo)@\(branch)/\(rest)") {
-                        list.append(mirror)
-                    }
+        // Security guard: NEVER leak private/authenticated URLs (Basic Auth or token/signature query params)
+        // to third-party public jsDelivr CDNs!
+        if comps.user != nil || comps.password != nil {
+            return list
+        }
+        if let queryItems = comps.queryItems, !queryItems.isEmpty {
+            let sensitiveKeys = ["token", "access_token", "auth", "key", "sig", "signature"]
+            let hasAuthParam = queryItems.contains { item in
+                let k = item.name.lowercased()
+                return sensitiveKeys.contains(k) || k.hasPrefix("x-amz-")
+            }
+            if hasAuthParam {
+                return list
+            }
+        }
+
+        guard let host = comps.host?.lowercased() else { return list }
+        let encodedSegments = comps.percentEncodedPath
+            .split(separator: "/")
+            .map(String.init)
+            .filter { !$0.isEmpty }
+
+        func appendJsDelivrMirrors(owner: String, repo: String, refAndPath: ArraySlice<String>) {
+            var segs = Array(refAndPath)
+            // Handle `refs/heads/<branch>/<path>` or `refs/tags/<tag>/<path>` when single-segment ref
+            if segs.count >= 4 && segs[0] == "refs" && (segs[1] == "heads" || segs[1] == "tags") {
+                segs.removeFirst(2)
+            }
+            guard segs.count >= 2 else { return }
+            let ref = segs[0]
+            let rest = segs.dropFirst().joined(separator: "/")
+            guard !ref.isEmpty, !rest.isEmpty else { return }
+            for cdn in ["https://testingcf.jsdelivr.net", "https://fastly.jsdelivr.net"] {
+                if let mirror = URL(string: "\(cdn)/gh/\(owner)/\(repo)@\(ref)/\(rest)") {
+                    list.append(mirror)
                 }
             }
+        }
+
+        if host == "raw.githubusercontent.com", encodedSegments.count >= 4 {
+            appendJsDelivrMirrors(
+                owner: encodedSegments[0],
+                repo: encodedSegments[1],
+                refAndPath: encodedSegments.dropFirst(2)
+            )
+        } else if host == "github.com", encodedSegments.count >= 5, encodedSegments[2] == "raw" {
+            appendJsDelivrMirrors(
+                owner: encodedSegments[0],
+                repo: encodedSegments[1],
+                refAndPath: encodedSegments.dropFirst(3)
+            )
         }
         return list
     }
 
     static func fetchUTF8WithMirrorFallback(
         urlString: String,
-        userAgent: String = "Surge iOS/3370 Concord/1.2.5"
+        userAgent: String = "Surge iOS/3370 Concord/\(ConcordAppInfo.version)"
     ) async throws -> String {
         let candidates = candidateMirrorURLs(for: urlString)
         guard !candidates.isEmpty else {
             throw URLError(.badURL)
         }
 
+        var primaryError: Error?
         var lastError: Error = URLError(.cannotLoadFromNetwork)
         for (idx, candidateURL) in candidates.enumerated() {
             let timeout: TimeInterval = (idx == 0 && candidates.count > 1) ? 9.0 : 18.0
@@ -254,17 +409,20 @@ enum ModuleResourceSupport {
                     userInfo: [NSLocalizedDescriptionKey: "资源内容为空或非 UTF-8 文本"]
                 )
             } catch {
+                if idx == 0 {
+                    primaryError = error
+                }
                 lastError = error
             }
         }
-        throw lastError
+        throw primaryError ?? lastError
     }
 
     // MARK: - Concord Content-Addressed Managed Store Seeder (`mitm.readModule`)
 
-    static func attachmentFilename(forURL url: String) -> String {
+    static func attachmentFilename(forURL url: String, isJavaScript: Bool = true) -> String {
         let hashHex = sha256Hex(Data(url.utf8))
-        let ext = sanitizedExtension(forURL: url) ?? "js"
+        let ext = sanitizedExtension(forURL: url) ?? (isJavaScript ? "js" : "dat")
         return "att_\(hashHex.prefix(24)).\(ext)"
     }
 
@@ -277,7 +435,8 @@ enum ModuleResourceSupport {
     }
 
     /// Seeds `<homeURL>/mitm/resources/managed/<sha256>.<ext>` and `<homeURL>/mitm/module-resources.json` (v2)
-    /// so `mitm.readModule` validates installed modules offline without "script-path ... has not been downloaded".
+    /// so `mitm.readModule` validates installed modules offline without "script-path ... has not been downloaded",
+    /// and prunes orphaned managed files no longer referenced by any installed module.
     static func seedInspectorManagedResources(modules: [InstalledSurgeModule], homeURL: URL) {
         let fm = FileManager.default
         let mitmDir = homeURL.appendingPathComponent("mitm", isDirectory: true)
@@ -296,6 +455,8 @@ enum ModuleResourceSupport {
         }
 
         let nowSec = Int(Date().timeIntervalSince1970)
+        var activeURLs = Set<String>()
+        var activeFiles = Set<String>()
         var changed = false
 
         for mod in modules {
@@ -303,7 +464,9 @@ enum ModuleResourceSupport {
             for (url, scriptText) in cached {
                 let bytes = Data(scriptText.utf8)
                 guard !bytes.isEmpty else { continue }
+                activeURLs.insert(url)
                 let fileName = concordManagedFilename(forURL: url, content: bytes)
+                activeFiles.insert(fileName)
                 let fileURL = managedDir.appendingPathComponent(fileName)
                 if !fm.fileExists(atPath: fileURL.path) {
                     try? bytes.write(to: fileURL, options: .atomic)
@@ -318,6 +481,18 @@ enum ModuleResourceSupport {
                     ]
                     changed = true
                 }
+            }
+        }
+
+        let staleKeys = urlsDict.keys.filter { !activeURLs.contains($0) }
+        if !staleKeys.isEmpty {
+            for k in staleKeys { urlsDict.removeValue(forKey: k) }
+            changed = true
+        }
+
+        if let existingFiles = try? fm.contentsOfDirectory(at: managedDir, includingPropertiesForKeys: nil) {
+            for fileURL in existingFiles where !activeFiles.contains(fileURL.lastPathComponent) {
+                try? fm.removeItem(at: fileURL)
             }
         }
 
@@ -337,6 +512,7 @@ enum ModuleResourceSupport {
     static func detectPhysicalNetworkSnapshot(path: Network.NWPath?) -> PhysicalNetworkSnapshot {
         var wifiIPv4: (String, String)?
         var cellIPv4: (String, String)?
+        var wiredIPv4: (String, String)?
         var otherIPv4: (String, String)?
         var wifiIPv6: (String, String)?
         var cellIPv6: (String, String)?
@@ -351,7 +527,7 @@ enum ModuleResourceSupport {
                 let isUp = (flags & IFF_UP) != 0 && (flags & IFF_LOOPBACK) == 0
                 if isUp, let addr = ifa.ifa_addr {
                     let name = String(cString: ifa.ifa_name)
-                    if !name.hasPrefix("utun") && !name.hasPrefix("ipsec") && !name.hasPrefix("lo") {
+                    if !name.hasPrefix("utun") && !name.hasPrefix("ipsec") && !name.hasPrefix("lo") && !name.hasPrefix("llw") && !name.hasPrefix("awdl") {
                         let family = Int32(addr.pointee.sa_family)
                         if family == AF_INET || family == AF_INET6 {
                             var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
@@ -366,16 +542,18 @@ enum ModuleResourceSupport {
                             ) == 0 {
                                 let ip = String(cString: hostBuf)
                                 if family == AF_INET && !ip.hasPrefix("169.254.") {
-                                    if name.hasPrefix("en") {
+                                    if name == "en0" {
                                         if wifiIPv4 == nil { wifiIPv4 = (name, ip) }
                                     } else if name.hasPrefix("pdp_ip") {
                                         if cellIPv4 == nil { cellIPv4 = (name, ip) }
+                                    } else if name.hasPrefix("en") {
+                                        if wiredIPv4 == nil { wiredIPv4 = (name, ip) }
                                     } else if otherIPv4 == nil {
                                         otherIPv4 = (name, ip)
                                     }
                                 } else if family == AF_INET6 && !ip.lowercased().hasPrefix("fe80:") {
                                     let cleanV6 = ip.components(separatedBy: "%").first ?? ip
-                                    if name.hasPrefix("en") {
+                                    if name == "en0" {
                                         if wifiIPv6 == nil { wifiIPv6 = (name, cleanV6) }
                                     } else if name.hasPrefix("pdp_ip") {
                                         if cellIPv6 == nil { cellIPv6 = (name, cleanV6) }
@@ -389,14 +567,25 @@ enum ModuleResourceSupport {
             }
         }
 
+        // Respect `NWPath.availableInterfaces.first?.type` first so Wi-Fi Assist / dual-stack cellular
+        // fallback reports `"cellular"` (`pdp_ip0`) instead of `"wifi"` (`en0`) when Wi-Fi has no internet!
+        let primaryType = path?.availableInterfaces.first?.type
         let prefersCellular: Bool
         let prefersWiFi: Bool
-        if let path {
-            prefersWiFi = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
-            prefersCellular = !prefersWiFi && path.usesInterfaceType(.cellular)
+        let prefersWired: Bool
+
+        if let primaryType {
+            prefersCellular = (primaryType == .cellular)
+            prefersWiFi = (primaryType == .wifi)
+            prefersWired = (primaryType == .wiredEthernet)
+        } else if let path {
+            prefersCellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
+            prefersWiFi = path.usesInterfaceType(.wifi)
+            prefersWired = path.usesInterfaceType(.wiredEthernet)
         } else {
             prefersWiFi = (wifiIPv4 != nil || wifiIPv6 != nil)
-            prefersCellular = !prefersWiFi && (cellIPv4 != nil || cellIPv6 != nil)
+            prefersWired = !prefersWiFi && (wiredIPv4 != nil)
+            prefersCellular = !prefersWiFi && !prefersWired && (cellIPv4 != nil || cellIPv6 != nil)
         }
 
         if prefersCellular {
@@ -406,6 +595,14 @@ enum ModuleResourceSupport {
                 ipv4Address: cellIPv4?.1,
                 ipv6Interface: cellIPv6?.0 ?? (cellIPv4 == nil ? "pdp_ip0" : nil),
                 ipv6Address: cellIPv6?.1
+            )
+        } else if prefersWired, let wired = wiredIPv4 {
+            return PhysicalNetworkSnapshot(
+                kind: "wired",
+                ipv4Interface: wired.0,
+                ipv4Address: wired.1,
+                ipv6Interface: nil,
+                ipv6Address: nil
             )
         } else if prefersWiFi {
             return PhysicalNetworkSnapshot(
@@ -423,7 +620,7 @@ enum ModuleResourceSupport {
                 ipv6Interface: cellIPv6?.0,
                 ipv6Address: cellIPv6?.1
             )
-        } else if let other = otherIPv4 {
+        } else if let other = otherIPv4 ?? wiredIPv4 {
             return PhysicalNetworkSnapshot(
                 kind: "other",
                 ipv4Interface: other.0,
@@ -442,10 +639,23 @@ enum ModuleResourceSupport {
         }
     }
 
-    static func buildSurgeNetworkJSHeader(for snap: PhysicalNetworkSnapshot) -> String {
+    static func buildSurgeNetworkJSHeader(
+        for snap: PhysicalNetworkSnapshot,
+        dnsServers: [String] = []
+    ) -> String {
+        let cleanDNS = dnsServers.map { entry -> String in
+            if let colon = entry.lastIndex(of: ":"), !entry.contains("]") {
+                let prefix = String(entry[..<colon])
+                if !prefix.contains(":") {
+                    return prefix
+                }
+            }
+            return entry
+        }
         let v4Obj: [String: Any] = [
             "primaryInterface": snap.ipv4Interface.map { $0 as Any } ?? NSNull(),
-            "primaryAddress": snap.ipv4Address.map { $0 as Any } ?? NSNull()
+            "primaryAddress": snap.ipv4Address.map { $0 as Any } ?? NSNull(),
+            "primaryRouter": NSNull()
         ]
         let v6Obj: [String: Any] = [
             "primaryInterface": snap.ipv6Interface.map { $0 as Any } ?? NSNull(),
@@ -457,7 +667,8 @@ enum ModuleResourceSupport {
             "wifi": [
                 "ssid": NSNull(),
                 "bssid": NSNull()
-            ] as [String: Any]
+            ] as [String: Any],
+            "dns": cleanDNS
         ]
         let jsonStr: String
         if let data = try? JSONSerialization.data(withJSONObject: netObj),
@@ -465,34 +676,84 @@ enum ModuleResourceSupport {
             jsonStr = encoded
         } else {
             let iface = snap.ipv4Interface ?? "en0"
-            jsonStr = "{\"v4\":{\"primaryInterface\":\"\(iface)\"},\"wifi\":{\"ssid\":null}}"
+            jsonStr = "{\"v4\":{\"primaryInterface\":\"\(iface)\",\"primaryAddress\":null,\"primaryRouter\":null},\"v6\":{\"primaryInterface\":null,\"primaryAddress\":null},\"wifi\":{\"ssid\":null,\"bssid\":null},\"dns\":[]}"
         }
-        // Single-line prefix without newline preserves original script line numbers for diagnostics.
-        return "if(typeof globalThis.$network===\"undefined\"){globalThis.$network=\(jsonStr);} "
+        // Unconditionally merge-overwrite `globalThis.$network` so reused QuickJS contexts or built-in stubs
+        // always reflect the latest live interface (`pdp_ip0` vs `en0`) after a physical network switch!
+        return "globalThis.$network=Object.assign({},globalThis.$network||{},\(jsonStr)); "
+    }
+
+    /// Injects `jsHeader` without breaking a leading `#!...` shebang or `"use strict";` directive prologue,
+    /// and without inserting extra newlines so line numbers in error diagnostics remain 1:1.
+    private static func injectJSHeader(_ jsHeader: String, into rawScript: String) -> String {
+        var script = ProfileComposer.normalizeRawText(rawScript)
+        var shebangLine: String?
+        if script.hasPrefix("#!") {
+            if let nl = script.firstIndex(of: "\n") {
+                shebangLine = String(script[..<nl])
+                script = String(script[script.index(after: nl)...])
+            } else {
+                return script
+            }
+        }
+
+        let trimmedLeading = script.drop(while: { $0 == " " || $0 == "\t" })
+        let injectedBody: String
+        if trimmedLeading.hasPrefix("\"use strict\";") {
+            let afterDirective = trimmedLeading.dropFirst("\"use strict\";".count)
+            injectedBody = "\"use strict\"; " + jsHeader + afterDirective
+        } else if trimmedLeading.hasPrefix("'use strict';") {
+            let afterDirective = trimmedLeading.dropFirst("'use strict';".count)
+            injectedBody = "'use strict'; " + jsHeader + afterDirective
+        } else {
+            injectedBody = jsHeader + script
+        }
+
+        if let shebangLine {
+            return shebangLine + "\n" + injectedBody
+        }
+        return injectedBody
     }
 
     @discardableResult
     static func writeTunnelAttachedScripts(
         _ attachedScripts: [String: String],
+        nonJSScriptNames: Set<String> = [],
         toHome homeURL: URL,
-        path: Network.NWPath?
+        path: Network.NWPath?,
+        dnsServers: [String] = []
     ) -> PhysicalNetworkSnapshot {
         let snap = detectPhysicalNetworkSnapshot(path: path)
-        guard !attachedScripts.isEmpty else { return snap }
-
+        let fm = FileManager.default
         let resourcesDir = homeURL
             .appendingPathComponent("mitm", isDirectory: true)
             .appendingPathComponent("resources", isDirectory: true)
-        try? FileManager.default.createDirectory(at: resourcesDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: resourcesDir, withIntermediateDirectories: true)
 
-        let jsPrefix = buildSurgeNetworkJSHeader(for: snap)
+        let jsPrefix = buildSurgeNetworkJSHeader(for: snap, dnsServers: dnsServers)
+        var activeNames = Set<String>()
+
         for (fileName, rawContent) in attachedScripts {
             guard !fileName.contains("/") && !fileName.contains("..") else { continue }
-            let finalText = fileName.lowercased().hasSuffix(".js")
-                ? (jsPrefix + rawContent)
+            activeNames.insert(fileName)
+            let lower = fileName.lowercased()
+            let shouldInjectJS = !nonJSScriptNames.contains(fileName)
+                && (lower.hasSuffix(".js") || lower.hasSuffix(".mjs") || lower.hasSuffix(".cjs"))
+            let finalText = shouldInjectJS
+                ? injectJSHeader(jsPrefix, into: rawContent)
                 : rawContent
             let targetURL = resourcesDir.appendingPathComponent(fileName)
             try? Data(finalText.utf8).write(to: targetURL, options: .atomic)
+        }
+
+        // Prune orphaned `att_*` files from uninstalled or updated modules.
+        if let existing = try? fm.contentsOfDirectory(at: resourcesDir, includingPropertiesForKeys: nil) {
+            for item in existing {
+                let name = item.lastPathComponent
+                if name.hasPrefix("att_") && !activeNames.contains(name) {
+                    try? fm.removeItem(at: item)
+                }
+            }
         }
         return snap
     }

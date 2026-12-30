@@ -1,7 +1,8 @@
 import Foundation
 
 /// Composes the final Clash/Mihomo YAML profile applied by Concord's engine:
-/// 1. Strips host-owned keys (`external-controller`, `secret`, `external-controller-cors`, `external-ui`, `external-ui-name`).
+/// 1. Strips host-owned & router-only keys (`external-controller`, `secret`, `ebpf`, `tproxy-port`, etc.),
+///    normalizes UTF-8 BOM / `\r` line endings, and cleans YAML document markers (`---` / `...`) and multi-line flow blocks.
 /// 2. Optionally synthesizes the top-level `mitm:` section with installed Surge/Loon/QX/Stash modules.
 /// 3. Optionally synthesizes the top-level `mesh:` (`mesh.tailscale`) section for Tailnet membership.
 enum ProfileComposer {
@@ -42,8 +43,10 @@ enum ProfileComposer {
             keysToRemove.insert("mesh")
         }
 
-        let hasCustomGeoxURL = containsTopLevelKey("geox-url", in: baseYAML)
-        let cleanedBody = stripTopLevelKeys(from: baseYAML, keysToRemove: keysToRemove)
+        let normalizedBase = normalizeRawText(baseYAML)
+        let hasCustomGeoxURL = containsTopLevelKey("geox-url", in: normalizedBase)
+        let cleanedBody = stripTopLevelKeys(from: normalizedBase, keysToRemove: keysToRemove)
+
         var out = ""
         out.append("mode: \(jsonQuoted(routingMode))\n")
         out.append("ipv6: \(enableIPv6 ? "true" : "false")\n")
@@ -85,33 +88,62 @@ enum ProfileComposer {
         tailscale: ManagedTailscaleSettings,
         mcp: ManagedMcpSettings
     ) -> [Int] {
-        guard tailscale.enabled else { return [] }
-        var set = Set(tailscale.extraInboundTCPPorts.filter { (2...65535).contains($0) })
-        if mcp.enabled && mcp.allowPeerAccess && mcp.exposeToTailnet && mcp.port > 1 {
+        guard tailscale.overrideProfileMesh && tailscale.enabled else { return [] }
+        var set = Set(tailscale.extraInboundTCPPorts.filter { (1024...65535).contains($0) })
+        if mcp.enabled && mcp.allowPeerAccess && !mcp.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && mcp.exposeToTailnet && (1024...65535).contains(Int(mcp.port)) {
             set.insert(Int(mcp.port))
         }
         return set.sorted()
     }
 
-    static func collectAttachedScripts(from modules: [InstalledSurgeModule]) -> [String: String] {
+    static func collectAttachedScripts(
+        from modules: [InstalledSurgeModule],
+        onlyEnabled: Bool = true
+    ) -> (scripts: [String: String], nonJSNames: [String]) {
         var out: [String: String] = [:]
+        var nonJS = Set<String>()
         for mod in modules {
-            guard let cached = mod.cachedScripts else { continue }
+            if onlyEnabled && !mod.enabled { continue }
+            guard let cached = mod.cachedScripts, !cached.isEmpty else { continue }
+            let resourceSpecs = ModuleResourceSupport.extractRemoteResources(from: mod.rawText)
+            let nonJSURLs = Set(resourceSpecs.filter { !$0.isJavaScript }.map(\.url))
             for (url, content) in cached where !content.isEmpty {
-                let attName = ModuleResourceSupport.attachmentFilename(forURL: url)
+                let isJS = !nonJSURLs.contains(url)
+                let attName = ModuleResourceSupport.attachmentFilename(forURL: url, isJavaScript: isJS)
                 out[attName] = content
+                if !isJS {
+                    nonJS.insert(attName)
+                }
             }
         }
-        return out
+        return (out, nonJS.sorted())
+    }
+
+    static func normalizeRawText(_ raw: String) -> String {
+        var s = raw
+        if s.hasPrefix("\u{FEFF}") {
+            s.removeFirst()
+        }
+        s = s.replacingOccurrences(of: "\r\n", with: "\n")
+        s = s.replacingOccurrences(of: "\r", with: "\n")
+        return s
     }
 
     static func containsTopLevelKey(_ targetKey: String, in yaml: String) -> Bool {
-        let normalized = yaml.replacingOccurrences(of: "\r\n", with: "\n")
+        let normalized = normalizeRawText(yaml)
+        let trimmedAll = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedAll.hasPrefix("{"),
+           let data = trimmedAll.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return obj[targetKey] != nil
+        }
+
         for line in normalized.components(separatedBy: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
             if let first = line.first, first == " " || first == "\t" { continue }
-            if extractTopLevelKey(from: line) == targetKey {
+            if extractTopLevelKey(from: line)?.key == targetKey {
                 return true
             }
         }
@@ -119,13 +151,45 @@ enum ProfileComposer {
     }
 
     static func stripTopLevelKeys(from yaml: String, keysToRemove: Set<String>) -> String {
-        let normalized = yaml.replacingOccurrences(of: "\r\n", with: "\n")
+        let normalized = normalizeRawText(yaml)
+        let trimmedAll = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // If the entire base profile is a valid JSON object (YAML 1.2 subset), strip keys structurally
+        // and emit clean top-level YAML blocks so prepended/appended YAML sections never collide with `{...}`.
+        if trimmedAll.hasPrefix("{"),
+           let data = trimmedAll.data(using: .utf8),
+           var jsonObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            for k in keysToRemove {
+                jsonObj.removeValue(forKey: k)
+            }
+            var lines: [String] = []
+            for key in jsonObj.keys.sorted() {
+                if let val = jsonObj[key],
+                   let valData = try? JSONSerialization.data(withJSONObject: val, options: [.fragmentsAllowed]),
+                   let valStr = String(data: valData, encoding: .utf8) {
+                    lines.append("\(jsonQuoted(key)): \(valStr)")
+                }
+            }
+            return lines.joined(separator: "\n")
+        }
+
         let lines = normalized.components(separatedBy: "\n")
         var result: [String] = []
         var skippingBlock = false
+        var skippingFlowDepth = 0
 
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            // If we are inside a multi-line flow collection (`{ ... }` or `[ ... ]`) belonging to a stripped key,
+            // keep skipping until bracket depth returns to 0 (even if the closing `}` / `]` is at column 0).
+            if skippingFlowDepth > 0 {
+                skippingFlowDepth = max(0, skippingFlowDepth + flowBracketDelta(in: line))
+                if skippingFlowDepth == 0 {
+                    skippingBlock = false
+                }
+                continue
+            }
 
             if trimmed.isEmpty || trimmed.hasPrefix("#") {
                 if !skippingBlock {
@@ -138,20 +202,36 @@ enum ProfileComposer {
             let isIndented = (firstChar == " " || firstChar == "\t")
 
             if !isIndented {
-                if trimmed == "---" || trimmed == "..." {
+                // Strip YAML document directives and document boundary markers so `compose` emits a single document.
+                if trimmed == "---" || trimmed.hasPrefix("--- ") || trimmed.hasPrefix("---\t") || trimmed.hasPrefix("---#")
+                    || trimmed == "..." || trimmed.hasPrefix("... ") || trimmed.hasPrefix("...\t")
+                    || trimmed.hasPrefix("%YAML ") || trimmed.hasPrefix("%TAG ") {
                     skippingBlock = false
-                    result.append(line)
                     continue
                 }
-                if trimmed.hasPrefix("-") {
+
+                // YAML sequence item at column 0 (`-` followed by whitespace or end-of-line, NOT `-key: val`)
+                if trimmed == "-" || trimmed.hasPrefix("- ") || trimmed.hasPrefix("-\t") {
                     if !skippingBlock {
                         result.append(line)
                     }
                     continue
                 }
-                if let keyName = extractTopLevelKey(from: line) {
-                    if keysToRemove.contains(keyName) {
-                        skippingBlock = true
+
+                if let parsedKey = extractTopLevelKey(from: line) {
+                    if keysToRemove.contains(parsedKey.key) {
+                        let rhs = parsedKey.rest.trimmingCharacters(in: .whitespaces)
+                        let flowDelta = flowBracketDelta(in: rhs)
+                        if flowDelta > 0 {
+                            skippingFlowDepth = flowDelta
+                            skippingBlock = true
+                        } else if rhs.isEmpty || rhs.hasPrefix("#") || rhs.hasPrefix("|") || rhs.hasPrefix(">") {
+                            // Block mapping / sequence / block scalar continues on indented lines below
+                            skippingBlock = true
+                        } else {
+                            // Complete single-line scalar (e.g. `secret: "abc"`) — don't swallow following top-level comments
+                            skippingBlock = false
+                        }
                         continue
                     } else {
                         skippingBlock = false
@@ -169,8 +249,54 @@ enum ProfileComposer {
         return result.joined(separator: "\n")
     }
 
-    private static func extractTopLevelKey(from line: String) -> String? {
-        guard let colonIdx = line.firstIndex(of: ":") else { return nil }
+    private static func extractTopLevelKey(from line: String) -> (key: String, rest: String)? {
+        var idx = line.startIndex
+        while idx < line.endIndex && (line[idx] == " " || line[idx] == "\t") {
+            idx = line.index(after: idx)
+        }
+        guard idx < line.endIndex else { return nil }
+
+        let first = line[idx]
+        if first == "\"" || first == "'" {
+            let quote = first
+            var cur = line.index(after: idx)
+            var keyChars = ""
+            var closed = false
+            while cur < line.endIndex {
+                let ch = line[cur]
+                if quote == "\"" && ch == "\\" {
+                    let next = line.index(after: cur)
+                    if next < line.endIndex {
+                        keyChars.append(line[next])
+                        cur = line.index(after: next)
+                        continue
+                    }
+                } else if quote == "'" && ch == "'" {
+                    let next = line.index(after: cur)
+                    if next < line.endIndex && line[next] == "'" {
+                        keyChars.append("'")
+                        cur = line.index(after: next)
+                        continue
+                    }
+                }
+                if ch == quote {
+                    closed = true
+                    cur = line.index(after: cur)
+                    break
+                }
+                keyChars.append(ch)
+                cur = line.index(after: cur)
+            }
+            guard closed, !keyChars.isEmpty else { return nil }
+            while cur < line.endIndex && (line[cur] == " " || line[cur] == "\t") {
+                cur = line.index(after: cur)
+            }
+            guard cur < line.endIndex, line[cur] == ":" else { return nil }
+            let restStart = line.index(after: cur)
+            return (keyChars, String(line[restStart...]))
+        }
+
+        guard let colonIdx = line[idx...].firstIndex(of: ":") else { return nil }
         let afterColon = line.index(after: colonIdx)
         if afterColon < line.endIndex {
             let nextChar = line[afterColon]
@@ -178,10 +304,45 @@ enum ProfileComposer {
                 return nil
             }
         }
-        let rawKey = line[..<colonIdx]
-            .trimmingCharacters(in: .whitespaces)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-        return rawKey.isEmpty ? nil : rawKey
+        let rawKey = line[idx..<colonIdx].trimmingCharacters(in: .whitespaces)
+        guard !rawKey.isEmpty else { return nil }
+        return (rawKey, String(line[afterColon...]))
+    }
+
+    private static func flowBracketDelta(in text: String) -> Int {
+        var delta = 0
+        var inQuote = false
+        var quoteChar: Character = "\""
+        var escaped = false
+
+        for ch in text {
+            if inQuote {
+                if escaped {
+                    escaped = false
+                    continue
+                }
+                if quoteChar == "\"" && ch == "\\" {
+                    escaped = true
+                    continue
+                }
+                if ch == quoteChar {
+                    inQuote = false
+                }
+                continue
+            }
+            if ch == "#" {
+                break
+            }
+            if ch == "\"" || ch == "'" {
+                inQuote = true
+                quoteChar = ch
+            } else if ch == "{" || ch == "[" {
+                delta += 1
+            } else if ch == "}" || ch == "]" {
+                delta -= 1
+            }
+        }
+        return delta
     }
 
     private static func renderMeshSection(tailscale: ManagedTailscaleSettings) -> String {
@@ -204,7 +365,7 @@ enum ProfileComposer {
         s += "    ephemeral: \(tailscale.ephemeral ? "true" : "false")\n"
         s += "    accept-routes: \(tailscale.acceptRoutes ? "true" : "false")\n"
         let cleanExit = tailscale.exitNode.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanExit.isEmpty {
+        if !cleanExit.isEmpty && cleanExit.lowercased() != cleanHost.lowercased() {
             s += "    exit-node: \(jsonQuoted(cleanExit))\n"
             s += "    exit-node-allow-lan-access: \(tailscale.exitNodeAllowLANAccess ? "true" : "false")\n"
         }
@@ -221,9 +382,10 @@ enum ProfileComposer {
         modules: [InstalledSurgeModule],
         systemVersionString: String
     ) -> String {
+        let shouldDecryptTLS = effectiveEnable && mitm.decryptTLS && !mitm.caFingerprint.isEmpty
         var s = "mitm:\n"
         s += "  enable: \(effectiveEnable ? "true" : "false")\n"
-        s += "  decrypt-tls: \((mitm.enableMitm && mitm.decryptTLS) ? "true" : "false")\n"
+        s += "  decrypt-tls: \(shouldDecryptTLS ? "true" : "false")\n"
         s += "  h2: \(mitm.enableH2 ? "true" : "false")\n"
         s += "  skip-server-cert-verify: \(mitm.skipServerCertVerify ? "true" : "false")\n"
         if !mitm.caFingerprint.isEmpty {
@@ -250,13 +412,18 @@ enum ProfileComposer {
                 var synthesizedText = mod.rawText
                 var moduleAttachments: [String: String] = [:]
                 if let cached = mod.cachedScripts, !cached.isEmpty {
+                    let resourceSpecs = ModuleResourceSupport.extractRemoteResources(from: mod.rawText)
+                    let nonJSURLs = Set(resourceSpecs.filter { !$0.isJavaScript }.map(\.url))
                     let sortedURLs = cached.keys.sorted { $0.count > $1.count }
                     for url in sortedURLs {
-                        guard let scriptBody = cached[url], !scriptBody.isEmpty,
-                              synthesizedText.contains(url) else { continue }
-                        let attName = ModuleResourceSupport.attachmentFilename(forURL: url)
-                        synthesizedText = synthesizedText.replacingOccurrences(of: url, with: attName)
-                        moduleAttachments[attName] = attName
+                        guard let scriptBody = cached[url], !scriptBody.isEmpty else { continue }
+                        let isJS = !nonJSURLs.contains(url)
+                        let attName = ModuleResourceSupport.attachmentFilename(forURL: url, isJavaScript: isJS)
+                        let replaced = replaceResourceURLInModuleLines(synthesizedText, targetURL: url, replacement: attName)
+                        if replaced != synthesizedText {
+                            synthesizedText = replaced
+                            moduleAttachments[attName] = attName
+                        }
                     }
                 }
 
@@ -282,6 +449,41 @@ enum ProfileComposer {
         }
 
         return s
+    }
+
+    /// Replaces `targetURL` only on non-comment lines at exact URL token boundaries
+    /// (avoiding corrupting `#!homepage` metadata or longer URLs sharing the same prefix).
+    private static func replaceResourceURLInModuleLines(
+        _ rawText: String,
+        targetURL: String,
+        replacement: String
+    ) -> String {
+        let escapedURL = NSRegularExpression.escapedPattern(for: targetURL)
+        let pattern = #"((?:script-path|jq-path|mock-data|data)\s*=\s*["']?)"# + escapedURL + #"(?=["'\s,]|$)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return rawText
+        }
+        let escapedReplacement = NSRegularExpression.escapedTemplate(for: replacement)
+        let lines = normalizeRawText(rawText).components(separatedBy: "\n")
+        var outLines: [String] = []
+        outLines.reserveCapacity(lines.count)
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#") || trimmed.hasPrefix("//") || trimmed.hasPrefix(";") {
+                outLines.append(line)
+                continue
+            }
+            let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+            let updated = regex.stringByReplacingMatches(
+                in: line,
+                options: [],
+                range: nsRange,
+                withTemplate: "$1\(escapedReplacement)"
+            )
+            outLines.append(updated)
+        }
+        return outLines.joined(separator: "\n")
     }
 
     static func jsonQuoted(_ text: String) -> String {

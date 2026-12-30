@@ -1,8 +1,9 @@
 import SwiftUI
+import UIKit
 
-/// Surge 6.11 `SGUMoreViewController` ("更多" Tab):
-/// Clean, structured settings hub covering Profiles, Warning Messages, AI Integration (MCP),
-/// Tailscale Mesh, Modules, MitM CA, Home & Dark Appearance preferences, and Userspace Stack settings.
+/// More Tab (`更多`):
+/// Structured settings hub covering Profiles, Warning Messages, AI Integration (MCP),
+/// Tailscale Mesh, Modules, MitM CA, Home & Appearance preferences, and Userspace Stack settings.
 struct MoreToolboxView: View {
     @EnvironmentObject private var store: ConcordStore
     @State private var showCustomizeHome = false
@@ -17,7 +18,7 @@ struct MoreToolboxView: View {
                 Section("配置") {
                     NavigationLink(value: MoreRoute.profiles) {
                         moreRow(
-                            title: "配置列表",
+                            title: "配置与订阅",
                             subtitle: store.activeProfile.name,
                             icon: "doc.text.fill",
                             tint: .blue
@@ -27,7 +28,7 @@ struct MoreToolboxView: View {
                     NavigationLink(value: MoreRoute.warnings) {
                         HStack {
                             moreRow(
-                                title: "配置告警消息",
+                                title: "告警消息",
                                 subtitle: warningCount == 0 ? "当前无配置或兼容告警" : "共 \(warningCount) 条内核提示",
                                 icon: "exclamationmark.triangle.fill",
                                 tint: warningCount == 0 ? .secondary : .orange
@@ -39,7 +40,7 @@ struct MoreToolboxView: View {
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
-                                    .background(Color.orange, in: Capsule())
+                                    .background(Color.red, in: Capsule())
                             }
                         }
                     }
@@ -49,7 +50,7 @@ struct MoreToolboxView: View {
                     NavigationLink(value: MoreRoute.mcp) {
                         let peerNote = store.mcpSettings.allowPeerAccess ? "允许外部与 Tailnet" : "仅本机 127.0.0.1"
                         moreRow(
-                            title: "AI 集成 (MCP 服务器 & HTTP API)",
+                            title: "AI 集成",
                             subtitle: store.mcpSettings.enabled
                                 ? ":\(store.mcpSettings.port)/v1/mcp · \(peerNote)"
                                 : "MCP 服务器未开启",
@@ -61,9 +62,9 @@ struct MoreToolboxView: View {
                     NavigationLink(value: MoreRoute.tailscale) {
                         let ip = store.runtimeSnapshot?.tailscaleBrief?.ipv4
                         moreRow(
-                            title: "Tailscale 私有组网",
+                            title: "Tailscale 组网",
                             subtitle: store.tailscaleSettings.enabled
-                                ? (ip ?? "已开启 (\(store.runtimeSnapshot?.tailscaleBrief?.state ?? "待连接"))")
+                                ? (store.isConnected ? (ip ?? "已开启 (\(store.runtimeSnapshot?.tailscaleBrief?.state ?? "待连接"))") : "已配置（连接 VPN 后启动）")
                                 : "未开启 (按需加载 0 内存占用)",
                             icon: "point.3.filled.connected.trianglepath.dotted",
                             tint: .teal
@@ -83,9 +84,12 @@ struct MoreToolboxView: View {
                     }
 
                     NavigationLink(value: MoreRoute.mitm) {
+                        let caNote = store.caCertificate != nil
+                            ? (store.isCaTrustedBySystem ? "CA 已受信任" : "CA 待开启信任")
+                            : "未生成 CA"
                         moreRow(
-                            title: "MitM 与 CA 根证书",
-                            subtitle: store.mitmSettings.enableMitm ? "HTTPS 解密已开启" : (store.caCertificate != nil ? "CA 已生成" : "未生成 CA"),
+                            title: "MitM",
+                            subtitle: store.mitmSettings.enableMitm ? "HTTPS 解密已开启 · \(caNote)" : caNote,
                             icon: "lock.open.rotation",
                             tint: .orange
                         )
@@ -93,8 +97,8 @@ struct MoreToolboxView: View {
 
                     NavigationLink(value: MoreRoute.networkStack) {
                         moreRow(
-                            title: "用户态 TUN 协议栈与测速设置",
-                            subtitle: "\(store.networkOptions.congestionController.uppercased()) · MTU \(store.networkOptions.mtu) · \(store.networkOptions.enableIPv6 ? "IPv6 开启" : "仅 IPv4")",
+                            title: "协议栈与测速设置",
+                            subtitle: "\(store.effectiveCongestionController.uppercased()) · MTU \(store.effectiveMTU) · \(store.networkOptions.enableIPv6 ? "IPv6 开启" : "仅 IPv4")",
                             icon: "cpu.fill",
                             tint: .cyan
                         )
@@ -114,7 +118,7 @@ struct MoreToolboxView: View {
                         }
                     } label: {
                         moreRow(
-                            title: "深色外观",
+                            title: "外观模式",
                             subtitle: store.homeSettings.appearanceMode.title,
                             icon: "circle.lefthalf.filled",
                             tint: .gray
@@ -124,21 +128,28 @@ struct MoreToolboxView: View {
                     Button {
                         showCustomizeHome = true
                     } label: {
-                        moreRow(
-                            title: "Surge 6 首页样式与卡片定制",
-                            subtitle: store.homeSettings.switchStyle.title,
-                            icon: "house.fill",
-                            tint: .blue
-                        )
+                        HStack {
+                            moreRow(
+                                title: "首页样式与卡片定制",
+                                subtitle: store.homeSettings.switchStyle.title,
+                                icon: "house.fill",
+                                tint: .blue
+                            )
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .contentShape(Rectangle())
                     }
-                    .foregroundStyle(.primary)
+                    .buttonStyle(.plain)
                 }
 
                 Section("关于") {
-                    LabeledContent("客户端版本", value: "v1.2.5")
+                    LabeledContent("客户端版本", value: "v\(ConcordAppInfo.version)")
                     LabeledContent("内核与组网引擎", value: "Concord Rust + Tsnet (arm64)")
                     if store.isConnected, let snap = store.runtimeSnapshot {
-                        LabeledContent("扩展 PID 与内存", value: String(format: "PID %d · %.2f MB", snap.pid, snap.memoryFootprintMB))
+                        LabeledContent("隧道扩展 PID 与内存", value: String(format: "PID %d · %.2f MB", snap.pid, snap.memoryFootprintMB))
                             .monospacedDigit()
                     }
                 }
@@ -152,6 +163,8 @@ struct MoreToolboxView: View {
                     WarningsMessagesView()
                 case .modules:
                     ModulesManagerView()
+                case .moduleDetail(let id):
+                    ModuleDetailView(moduleId: id)
                 case .mitm:
                     MitmConfigView()
                 case .tailscale:
@@ -160,8 +173,6 @@ struct MoreToolboxView: View {
                     McpServerConfigView()
                 case .networkStack:
                     NetworkStackDiagView()
-                case .customizeHome:
-                    CustomizeHomeSheet()
                 }
             }
             .sheet(isPresented: $showCustomizeHome) {
@@ -202,7 +213,7 @@ struct WarningsMessagesView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(.green)
-                        Text(store.isConnected ? "当前生效的配置与模块无任何告警消息。" : "启动隧道后将在此展示内核解析出的结构化配置告警。")
+                        Text(store.isConnected ? "当前生效的配置与模块无任何告警消息。" : "启动 VPN 后将在此展示内核解析出的结构化配置告警。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -213,7 +224,7 @@ struct WarningsMessagesView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
                                 Text(warn.level.uppercased())
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .font(.caption2.monospaced().weight(.bold))
                                     .foregroundStyle(.orange)
                                 if !warn.path.isEmpty {
                                     Text(warn.path)
@@ -238,6 +249,9 @@ struct WarningsMessagesView: View {
 struct NetworkStackDiagView: View {
     @EnvironmentObject private var store: ConcordStore
     @State private var isProbing = false
+    @State private var customMTUText: String = ""
+
+    private let presetMTUs = [1280, 1360, 1400, 1500, 4064]
 
     var body: some View {
         Form {
@@ -246,7 +260,7 @@ struct NetworkStackDiagView: View {
                     get: { store.networkOptions.congestionController },
                     set: { val in
                         store.networkOptions.congestionController = val
-                        store.saveState()
+                        Task { await store.hotReloadTunnelIfConnected() }
                     }
                 )) {
                     Text("BBR").tag("bbr")
@@ -254,17 +268,26 @@ struct NetworkStackDiagView: View {
                     Text("Reno").tag("reno")
                 }
 
-                Picker("虚拟网卡 MTU", selection: Binding(
-                    get: { store.networkOptions.mtu },
+                Picker("虚拟网卡 MTU 预设", selection: Binding(
+                    get: { presetMTUs.contains(store.networkOptions.mtu) ? store.networkOptions.mtu : 1400 },
                     set: { val in
                         store.networkOptions.mtu = val
-                        store.saveState()
+                        customMTUText = String(val)
+                        Task { await store.hotReloadTunnelIfConnected() }
                     }
                 )) {
+                    Text("1280 (保守双栈/IPv6 最低值)").tag(1280)
                     Text("1360 (兼容 WireGuard/Tailscale 嵌套)").tag(1360)
                     Text("1400 (推荐默认)").tag(1400)
                     Text("1500 (标准以太网)").tag(1500)
                     Text("4064 (高吞吐)").tag(4064)
+                }
+
+                LabeledContent("自定义 MTU (1280-9000)") {
+                    TextField("1400", text: $customMTUText)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .font(.subheadline.monospacedDigit())
                 }
 
                 Toggle("启用完整 IPv6 支持 (查询 AAAA)", isOn: Binding(
@@ -283,7 +306,7 @@ struct NetworkStackDiagView: View {
                         get: { store.networkOptions.delayTestURL },
                         set: { val in
                             store.networkOptions.delayTestURL = val
-                            store.saveState()
+                            store.scheduleSaveState()
                         }
                     ))
                     .font(.footnote.monospaced())
@@ -294,7 +317,7 @@ struct NetworkStackDiagView: View {
             } header: {
                 Text("纯 Rust 用户态网络协议栈")
             } footer: {
-                Text("开启 IPv6 后会同时查询域名的 AAAA 记录；若上游 DNS 处理 AAAA 较慢可能略微增加延迟，请按需开启。MTU 与拥塞控制算法在下次重启隧道时注入。")
+                Text("修改拥塞算法、MTU 或 IPv6 开关后，若 VPN 正在运行将自动热重建虚拟网卡协议栈并立即生效。")
             }
 
             if store.isConnected {
@@ -319,6 +342,12 @@ struct NetworkStackDiagView: View {
                     if let ip = store.outboundIpProbe {
                         LabeledContent("出口地址", value: ip.ip)
                             .font(.footnote.monospaced())
+                            .foregroundStyle(ip.error == nil ? .primary : .red)
+                        if let err = ip.error {
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
                         if let country = ip.country, !country.isEmpty {
                             LabeledContent("地区", value: country)
                         }
@@ -326,8 +355,10 @@ struct NetworkStackDiagView: View {
                             LabeledContent("ASN / 组织", value: org)
                                 .font(.footnote)
                         }
-                        LabeledContent("探测耗时", value: "\(ip.delayMs) ms")
-                            .monospacedDigit()
+                        if ip.error == nil {
+                            LabeledContent("探测耗时", value: "\(ip.delayMs) ms")
+                                .monospacedDigit()
+                        }
                     }
 
                     Button {
@@ -338,7 +369,34 @@ struct NetworkStackDiagView: View {
                 }
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("协议栈与测速设置")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    commitCustomMTUIfNeeded()
+                }
+            }
+        }
+        .onAppear {
+            customMTUText = String(store.networkOptions.mtu)
+        }
+        .onDisappear {
+            commitCustomMTUIfNeeded()
+            store.saveState()
+        }
+    }
+
+    private func commitCustomMTUIfNeeded() {
+        let trimmed = customMTUText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let val = Int(trimmed), (1280...9000).contains(val), val != store.networkOptions.mtu {
+            store.networkOptions.mtu = val
+            Task { await store.hotReloadTunnelIfConnected() }
+        } else {
+            customMTUText = String(store.networkOptions.mtu)
+        }
     }
 }

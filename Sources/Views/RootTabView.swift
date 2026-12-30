@@ -29,12 +29,57 @@ enum ByteFormatter {
     }
 }
 
-/// Authentic Surge 6.11 5-Tab Bar (`SGUTabBarController`):
-/// 1. 首页 (`SGUStartV6ViewController`)
-/// 2. 配置 (`SGUConfigureRootViewController`)
-/// 3. 策略 (`SGUProxySelectViewController`)
-/// 4. 工具 (`SGUUtilitiesRootViewController`)
-/// 5. 更多 (`SGUMoreViewController`)
+/// Non-intrusive floating toast banner anchored above the bottom safe area (`allowsHitTesting(false)`),
+/// so it NEVER obscures or blocks Dynamic Island / navigation bar buttons and can also render inside modal sheets.
+struct ConcordToastOverlayModifier: ViewModifier {
+    @EnvironmentObject private var store: ConcordStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let bottomOffset: CGFloat
+
+    func body(content: Content) -> some View {
+        ZStack(alignment: .bottom) {
+            content
+
+            if let banner = store.bannerMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text(banner)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.regularMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+                .padding(.horizontal, 20)
+                .padding(.bottom, bottomOffset)
+                .allowsHitTesting(false)
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                .zIndex(50)
+            }
+        }
+        .animation(reduceMotion ? .easeOut(duration: 0.15) : .snappy(duration: 0.24), value: store.bannerMessage)
+    }
+}
+
+extension View {
+    func concordToastOverlay(bottomOffset: CGFloat = 62) -> some View {
+        modifier(ConcordToastOverlayModifier(bottomOffset: bottomOffset))
+    }
+}
+
+/// 5-Tab Bar Root View:
+/// 1. 首页
+/// 2. 配置
+/// 3. 策略
+/// 4. 工具
+/// 5. 更多
 struct RootTabView: View {
     @EnvironmentObject private var store: ConcordStore
 
@@ -47,58 +92,39 @@ struct RootTabView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            TabView(selection: $store.selectedTab) {
-                DashboardView()
-                    .tabItem {
-                        Label("首页", systemImage: "gauge.with.dots.needle.67percent")
-                    }
-                    .tag(ConcordTab.home)
+        TabView(selection: $store.selectedTab) {
+            DashboardView()
+                .tabItem {
+                    Label("首页", systemImage: "gauge.with.dots.needle.67percent")
+                }
+                .tag(ConcordTab.home)
 
-                ConfigureView()
-                    .tabItem {
-                        Label("配置", systemImage: "slider.horizontal.3")
-                    }
-                    .tag(ConcordTab.configure)
+            ConfigureView()
+                .tabItem {
+                    Label("配置", systemImage: "slider.horizontal.3")
+                }
+                .tag(ConcordTab.configure)
 
-                ProxiesView()
-                    .tabItem {
-                        Label("策略", systemImage: "point.3.connected.trianglepath.dotted")
-                    }
-                    .tag(ConcordTab.policy)
+            ProxiesView()
+                .tabItem {
+                    Label("策略", systemImage: "point.3.filled.connected.trianglepath.dotted")
+                }
+                .tag(ConcordTab.policy)
 
-                ActivityView()
-                    .tabItem {
-                        Label("工具", systemImage: "wrench.and.screwdriver.fill")
-                    }
-                    .tag(ConcordTab.utilities)
+            ActivityView()
+                .tabItem {
+                    Label("工具", systemImage: "wrench.and.screwdriver.fill")
+                }
+                .tag(ConcordTab.utilities)
 
-                MoreToolboxView()
-                    .tabItem {
-                        Label("更多", systemImage: "ellipsis.circle.fill")
-                    }
-                    .tag(ConcordTab.more)
-            }
-
-            if let banner = store.bannerMessage {
-                Text(banner)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(.regularMaterial, in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-                    )
-                    .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
-                    .padding(.top, 8)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .zIndex(10)
-            }
+            MoreToolboxView()
+                .tabItem {
+                    Label("更多", systemImage: "ellipsis.circle.fill")
+                }
+                .tag(ConcordTab.more)
         }
+        .concordToastOverlay(bottomOffset: 62)
         .preferredColorScheme(preferredScheme)
-        .animation(.snappy(duration: 0.25), value: store.bannerMessage)
         .alert(
             "操作提示",
             isPresented: Binding(

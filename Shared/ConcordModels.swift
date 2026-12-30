@@ -1,6 +1,14 @@
+import CryptoKit
+import Darwin
 import Foundation
 
-// MARK: - Surge 6 Style UI & Home Preferences
+// MARK: - App Version Single Source of Truth
+
+enum ConcordAppInfo {
+    static let version = "1.2.6"
+}
+
+// MARK: - Home & Appearance Preferences
 
 enum StartSwitchStyle: String, Codable, CaseIterable, Identifiable {
     case collapsesWhenRunning = "collapses"
@@ -82,7 +90,7 @@ enum DashboardCardKind: String, Codable, CaseIterable, Identifiable {
     var iconName: String {
         switch self {
         case .activity: return "bolt.fill"
-        case .outboundPath: return "point.3.connected.trianglepath.dotted"
+        case .outboundPath: return "point.3.filled.connected.trianglepath.dotted"
         case .policyLatency: return "speedometer"
         case .meshAndMcp: return "network"
         case .trafficUsage: return "chart.bar.fill"
@@ -92,36 +100,65 @@ enum DashboardCardKind: String, Codable, CaseIterable, Identifiable {
 }
 
 enum NodeFlagHelper {
-    private static let rules: [(keywords: [String], badge: String)] = [
+    /// Phrase / CJK keywords matched via substring (`contains`) — ordered so specific names win before short codes.
+    private static let substringRules: [(keywords: [String], badge: String)] = [
         (["direct", "直连"], "🟢"),
         (["reject", "drop", "拦截", "拒绝"], "⛔"),
-        (["hk", "hong kong", "hongkong", "香港", "沪港", "深港", "广港", "hkt", "hkg"], "🇭🇰"),
-        (["tw", "taiwan", "taipei", "台湾", "台北", "新北", "彰化", "hinet", "tpe"], "🇹🇼"),
-        (["jp", "japan", "tokyo", "osaka", "日本", "东京", "大阪", "nrt", "kix"], "🇯🇵"),
-        (["sg", "singapore", "新加坡", "狮城", "sin"], "🇸🇬"),
-        (["us", "usa", "united states", "america", "美国", "洛杉矶", "圣何塞", "西雅图", "硅谷", "lax", "sjc"], "🇺🇸"),
-        (["kr", "korea", "seoul", "韩国", "首尔", "春川", "icn"], "🇰🇷"),
-        (["de", "germany", "frankfurt", "德国", "法兰克福", "fra"], "🇩🇪"),
-        (["uk", "gb", "britain", "london", "英国", "伦敦", "lhr"], "🇬🇧"),
-        (["nl", "netherlands", "amsterdam", "荷兰", "阿姆斯特丹", "ams"], "🇳🇱"),
-        (["fr", "france", "paris", "法国", "巴黎"], "🇫🇷"),
-        (["au", "australia", "sydney", "澳大利亚", "澳洲", "悉尼"], "🇦🇺"),
-        (["ca", "canada", "toronto", "加拿大", "多伦多", "温哥华"], "🇨🇦"),
-        (["in", "india", "mumbai", "印度", "孟买"], "🇮🇳"),
-        (["tr", "turkey", "土耳其", "伊斯坦布尔"], "🇹🇷"),
-        (["ru", "russia", "moscow", "俄罗斯", "莫斯科"], "🇷🇺"),
-        (["is", "iceland", "冰岛", "雷克雅未克"], "🇮🇸"),
-        (["tailscale", "tsnet"], "🕸️")
+        (["tailscale", "tsnet"], "🕸️"),
+        (["hong kong", "hongkong", "香港", "沪港", "深港", "广港"], "🇭🇰"),
+        (["taiwan", "taipei", "台湾", "台北", "新北", "彰化", "hinet"], "🇹🇼"),
+        (["japan", "tokyo", "osaka", "日本", "东京", "大阪"], "🇯🇵"),
+        (["singapore", "新加坡", "狮城"], "🇸🇬"),
+        (["australia", "sydney", "melbourne", "澳大利亚", "澳洲", "悉尼"], "🇦🇺"),
+        (["russia", "moscow", "俄罗斯", "莫斯科"], "🇷🇺"),
+        (["united states", "america", "美国", "洛杉矶", "圣何塞", "西雅图", "硅谷"], "🇺🇸"),
+        (["korea", "seoul", "韩国", "首尔", "春川"], "🇰🇷"),
+        (["germany", "frankfurt", "德国", "法兰克福"], "🇩🇪"),
+        (["britain", "united kingdom", "london", "英国", "伦敦"], "🇬🇧"),
+        (["netherlands", "amsterdam", "荷兰", "阿姆斯特丹"], "🇳🇱"),
+        (["france", "paris", "法国", "巴黎"], "🇫🇷"),
+        (["canada", "toronto", "vancouver", "加拿大", "多伦多", "温哥华"], "🇨🇦"),
+        (["india", "mumbai", "印度", "孟买"], "🇮🇳"),
+        (["turkey", "istanbul", "土耳其", "伊斯坦布尔"], "🇹🇷"),
+        (["iceland", "reykjavik", "冰岛", "雷克雅未克"], "🇮🇸")
+    ]
+
+    /// Short 2–3 letter ASCII ISO/airport codes matched strictly on non-ASCII-letter token boundaries
+    /// (prevents false positives like "Australia" -> US, "Node" -> DE, "Network" -> TW, "Online" -> NL).
+    private static let tokenRules: [(tokens: Set<String>, badge: String)] = [
+        (["hk", "hkg", "hkt"], "🇭🇰"),
+        (["tw", "tpe"], "🇹🇼"),
+        (["jp", "nrt", "kix", "tyo"], "🇯🇵"),
+        (["sg", "sin", "sgp"], "🇸🇬"),
+        (["us", "usa", "lax", "sjc", "sea", "ord", "ewr"], "🇺🇸"),
+        (["kr", "kor", "icn"], "🇰🇷"),
+        (["de", "deu", "fra"], "🇩🇪"),
+        (["uk", "gb", "gbr", "lhr"], "🇬🇧"),
+        (["nl", "nld", "ams"], "🇳🇱"),
+        (["fr", "fra_cdg", "cdg"], "🇫🇷"),
+        (["au", "aus", "syd"], "🇦🇺"),
+        (["ca", "can", "yyz", "yvr"], "🇨🇦"),
+        (["in", "ind", "bom"], "🇮🇳"),
+        (["tr", "tur", "ist"], "🇹🇷"),
+        (["ru", "rus", "svo"], "🇷🇺"),
+        (["is", "isl", "kef"], "🇮🇸")
     ]
 
     static func badge(for name: String) -> String {
-        let lower = name.lowercased()
-        // If the node name already starts with a regional flag emoji, avoid duplicating it.
         if let firstScalar = name.unicodeScalars.first,
            (0x1F1E6...0x1F1FF).contains(firstScalar.value) {
             return ""
         }
-        for entry in rules where entry.keywords.contains(where: { lower.contains($0) }) {
+        let lower = name.lowercased()
+        for entry in substringRules where entry.keywords.contains(where: { lower.contains($0) }) {
+            return entry.badge
+        }
+        let asciiTokens = Set(
+            lower.unicodeScalars
+                .split(whereSeparator: { !(($0.value >= 97 && $0.value <= 122)) })
+                .map { String(String.UnicodeScalarView($0)) }
+        )
+        for entry in tokenRules where !entry.tokens.isDisjoint(with: asciiTokens) {
             return entry.badge
         }
         return "🌐"
@@ -136,8 +173,19 @@ struct SubscriptionQuota: Codable, Equatable {
     var totalBytes: Int64
     var expireUnix: Int64?
 
-    var usedBytes: Int64 { max(0, uploadBytes + downloadBytes) }
-    var remainingBytes: Int64 { max(0, totalBytes - usedBytes) }
+    var usedBytes: Int64 {
+        let u = max(0, uploadBytes)
+        let d = max(0, downloadBytes)
+        let (sum, overflow) = u.addingReportingOverflow(d)
+        return overflow ? Int64.max : sum
+    }
+
+    var remainingBytes: Int64 {
+        let total = max(0, totalBytes)
+        let used = usedBytes
+        return total > used ? (total - used) : 0
+    }
+
     var usageFraction: Double {
         guard totalBytes > 0 else { return 0 }
         return min(1.0, max(0.0, Double(usedBytes) / Double(totalBytes)))
@@ -147,16 +195,25 @@ struct SubscriptionQuota: Codable, Equatable {
         var fields: [String: Int64] = [:]
         for part in headerValue.split(separator: ";") {
             let kv = part.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-            if kv.count == 2, let val = Int64(kv[1]) {
-                fields[kv[0].lowercased()] = val
+            guard kv.count == 2 else { continue }
+            let key = kv[0].lowercased()
+            let rawVal = kv[1]
+            if let v = Int64(rawVal) {
+                fields[key] = max(0, v)
+            } else if let uv = UInt64(rawVal) {
+                fields[key] = uv > UInt64(Int64.max) ? Int64.max : Int64(uv)
+            } else if let dv = Double(rawVal), dv.isFinite, dv >= 0 {
+                fields[key] = dv >= Double(Int64.max) ? Int64.max : Int64(dv)
             }
         }
         guard let total = fields["total"], total > 0 else { return nil }
+        let rawExpire = fields["expire"]
+        let normalizedExpire = (rawExpire != nil && rawExpire! > 0) ? rawExpire : nil
         return SubscriptionQuota(
             uploadBytes: fields["upload"] ?? 0,
             downloadBytes: fields["download"] ?? 0,
             totalBytes: total,
-            expireUnix: fields["expire"]
+            expireUnix: normalizedExpire
         )
     }
 }
@@ -168,6 +225,8 @@ struct ConcordProfileItem: Identifiable, Codable, Equatable {
     var yamlText: String
     var updatedAt: Date = Date()
     var quota: SubscriptionQuota?
+    /// Per-profile policy group node selections (optional for seamless upgrade from earlier builds).
+    var selections: [String: String]? = nil
 
     static let builtInDefault = ConcordProfileItem(
         name: "默认直连配置",
@@ -220,8 +279,7 @@ struct InstalledSurgeModule: Identifiable, Codable, Equatable {
     var asksConsent: Bool = false
     var issueCount: Int = 0
     var updatedAt: Date = Date()
-    /// Locally cached UTF-8 contents of remote `script-path` / `jq-path` URLs referenced by this module.
-    /// Optional for seamless backwards-compatible JSON decoding from earlier state bundles.
+    /// Locally cached UTF-8 contents of remote `script-path` / `jq-path` / `map-local` URLs referenced by this module.
     var cachedScripts: [String: String]? = nil
 
     /// Unique identifier passed to Concord's `mitm.modules[].name`.
@@ -261,11 +319,11 @@ struct ManagedTailscaleSettings: Codable, Equatable {
 struct ManagedMcpSettings: Codable, Equatable {
     var enabled: Bool = true
     var port: UInt16 = 6171
-    /// Mirrors Surge's `allow-peer-access`: exposes `/v1/mcp` beyond loopback (LAN & Tailscale `tailscaleInbound`).
+    /// Exposes `/v1/mcp` beyond loopback (LAN & Tailscale `tailscaleInbound`); requires non-empty `apiKey`.
     var allowPeerAccess: Bool = false
     /// Automatically forwards `port` over Concord's `tailscaleInbound.tcp` when both Tailscale and `allowPeerAccess` are active.
     var exposeToTailnet: Bool = true
-    /// Optional Bearer / `X-Key` secret required by `/v1/mcp`.
+    /// Optional Bearer / `X-Key` secret required by `/v1/mcp` (mandatory when `allowPeerAccess` is enabled or `Origin` header is present).
     var apiKey: String = ""
 }
 
@@ -289,7 +347,7 @@ struct HomeAppearanceSettings: Codable, Equatable {
     }
 }
 
-// MARK: - Concord Core JSON-RPC 2.0 DTOs (matching schema/api.json)
+// MARK: - Concord Core JSON-RPC 2.0 DTOs (verified against upstream schema/api.json)
 
 struct ConcordWarning: Codable, Identifiable, Equatable {
     var id: String { "\(level)|\(path)|\(message)" }
@@ -306,12 +364,13 @@ struct ConcordConfigApplyResult: Codable {
 }
 
 struct ConcordValidateIssue: Codable, Identifiable, Equatable {
-    var id: String { "\(severity ?? "error")|\(path ?? "")|\(message)" }
+    var id: String { "\(path ?? ""):\(line ?? 0):\(column ?? 0)|\(message)" }
+    let path: String?
+    let line: Int?
+    let column: Int?
+    let message: String
     let severity: String?
     let code: String?
-    let path: String?
-    let message: String
-    let line: Int?
 }
 
 struct ConcordConfigValidateResult: Codable {
@@ -343,13 +402,44 @@ struct ConcordProxyGroups: Codable, Equatable {
     let nodes: [ConcordNodeInfo]
 }
 
+/// Matches upstream `crates/proto/src/types/proxy.rs` `DelayRecord { time: i64, delay: u16 }`.
 struct ConcordDelayRecord: Codable, Equatable {
-    let time: String?
-    let delay: Int?
-    let value: Int?
+    let time: Int64
+    let delay: Int
 
-    var effectiveDelay: Int {
-        value ?? delay ?? 0
+    var effectiveDelay: Int { delay }
+
+    enum CodingKeys: String, CodingKey {
+        case time, delay, value
+    }
+
+    init(time: Int64 = 0, delay: Int) {
+        self.time = time
+        self.delay = delay
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let tInt = try? c.decode(Int64.self, forKey: .time) {
+            time = tInt
+        } else if let tStr = try? c.decode(String.self, forKey: .time), let parsed = Int64(tStr) {
+            time = parsed
+        } else {
+            time = 0
+        }
+        if let d = try? c.decode(Int.self, forKey: .delay) {
+            delay = d
+        } else if let v = try? c.decode(Int.self, forKey: .value) {
+            delay = v
+        } else {
+            delay = 0
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(time, forKey: .time)
+        try c.encode(delay, forKey: .delay)
     }
 }
 
@@ -377,14 +467,43 @@ struct ConcordProviderSubscriptionInfo: Codable, Equatable {
     let expire: Int64?
 }
 
+/// Matches upstream `crates/proto/src/types/proxy.rs` `ProviderInfo` (`updatedAt: Option<i64>`).
 struct ConcordProviderInfo: Codable, Identifiable, Equatable {
-    var id: String { name }
+    var id: String { "\(type ?? "proxy")|\(name)" }
     let name: String
     let type: String?
     let vehicleType: String?
     let count: Int?
-    let updatedAt: String?
+    let updatedAt: Int64?
     let subscriptionInfo: ConcordProviderSubscriptionInfo?
+
+    var isRuleProvider: Bool {
+        type?.lowercased() == "rule"
+    }
+
+    var itemUnitLabel: String {
+        isRuleProvider ? "条规则" : "个节点"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name, type, vehicleType, count, updatedAt, subscriptionInfo
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        type = try c.decodeIfPresent(String.self, forKey: .type)
+        vehicleType = try c.decodeIfPresent(String.self, forKey: .vehicleType)
+        count = try c.decodeIfPresent(Int.self, forKey: .count)
+        if let ts = try? c.decodeIfPresent(Int64.self, forKey: .updatedAt) {
+            updatedAt = ts
+        } else if let tsStr = try? c.decodeIfPresent(String.self, forKey: .updatedAt) {
+            updatedAt = Int64(tsStr)
+        } else {
+            updatedAt = nil
+        }
+        subscriptionInfo = try c.decodeIfPresent(ConcordProviderSubscriptionInfo.self, forKey: .subscriptionInfo)
+    }
 }
 
 struct ConcordProviderList: Codable, Equatable {
@@ -398,9 +517,10 @@ struct ConcordTrafficSample: Codable, Equatable {
     var totalDown: Int64 = 0
 }
 
+/// Matches upstream `crates/proto/src/types/live.rs` `ConnectionInfo` (`start: i64` Unix ms).
 struct ConcordConnectionItem: Codable, Identifiable, Equatable {
     let id: UInt64
-    let start: String
+    let start: Int64
     let network: String
     let sourceIp: String
     let sourcePort: UInt16
@@ -415,6 +535,36 @@ struct ConcordConnectionItem: Codable, Identifiable, Equatable {
     var upload: Int64
     var download: Int64
 
+    enum CodingKeys: String, CodingKey {
+        case id, start, network, sourceIp, sourcePort, destinationIp, destinationPort
+        case host, sniffHost, inboundType, chains, rule, rulePayload, upload, download
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UInt64.self, forKey: .id)
+        if let sInt = try? c.decode(Int64.self, forKey: .start) {
+            start = sInt
+        } else if let sStr = try? c.decode(String.self, forKey: .start), let parsed = Int64(sStr) {
+            start = parsed
+        } else {
+            start = 0
+        }
+        network = (try? c.decode(String.self, forKey: .network)) ?? "tcp"
+        sourceIp = (try? c.decode(String.self, forKey: .sourceIp)) ?? ""
+        sourcePort = (try? c.decode(UInt16.self, forKey: .sourcePort)) ?? 0
+        destinationIp = try c.decodeIfPresent(String.self, forKey: .destinationIp)
+        destinationPort = (try? c.decode(UInt16.self, forKey: .destinationPort)) ?? 0
+        host = try c.decodeIfPresent(String.self, forKey: .host)
+        sniffHost = try c.decodeIfPresent(String.self, forKey: .sniffHost)
+        inboundType = (try? c.decode(String.self, forKey: .inboundType)) ?? ""
+        chains = (try? c.decode([String].self, forKey: .chains)) ?? []
+        rule = (try? c.decode(String.self, forKey: .rule)) ?? ""
+        rulePayload = try c.decodeIfPresent(String.self, forKey: .rulePayload)
+        upload = (try? c.decode(Int64.self, forKey: .upload)) ?? 0
+        download = (try? c.decode(Int64.self, forKey: .download)) ?? 0
+    }
+
     var displayHost: String {
         (sniffHost?.isEmpty == false ? sniffHost : nil)
             ?? (host?.isEmpty == false ? host : nil)
@@ -423,7 +573,22 @@ struct ConcordConnectionItem: Codable, Identifiable, Equatable {
     }
 
     var displayTarget: String {
-        "\(displayHost):\(destinationPort)"
+        let h = displayHost
+        if h.contains(":") && !h.hasPrefix("[") {
+            return "[\(h)]:\(destinationPort)"
+        }
+        return "\(h):\(destinationPort)"
+    }
+
+    func matchesSearchQuery(_ query: String) -> Bool {
+        guard !query.isEmpty else { return true }
+        return displayTarget.localizedCaseInsensitiveContains(query)
+            || (destinationIp?.localizedCaseInsensitiveContains(query) ?? false)
+            || sourceIp.localizedCaseInsensitiveContains(query)
+            || rule.localizedCaseInsensitiveContains(query)
+            || (rulePayload?.localizedCaseInsensitiveContains(query) ?? false)
+            || network.localizedCaseInsensitiveContains(query)
+            || chains.joined(separator: " ").localizedCaseInsensitiveContains(query)
     }
 
     var isAppleDomain: Bool {
@@ -434,23 +599,106 @@ struct ConcordConnectionItem: Codable, Identifiable, Equatable {
     }
 }
 
+private struct LossyDecodableElement<Element: Decodable>: Decodable {
+    let value: Element?
+    init(from decoder: Decoder) throws {
+        value = try? Element(from: decoder)
+    }
+}
+
+/// Initial `snapshot` returned by `connection.watch` (`ConnectionSnapshot { connections: Vec<ConnectionInfo> }`).
+struct ConcordConnectionSnapshot: Decodable {
+    let connections: [ConcordConnectionItem]
+
+    enum CodingKeys: String, CodingKey {
+        case connections
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let lossy = (try? c.decode([LossyDecodableElement<ConcordConnectionItem>].self, forKey: .connections)) ?? []
+        connections = lossy.compactMap(\.value)
+    }
+}
+
 struct ConcordConnectionCounter: Codable {
     let id: UInt64
     let upload: Int64
     let download: Int64
 }
 
-struct ConcordConnectionDelta: Codable {
+/// Stream event delta from `connection.watch` — decodes `opened` lossily so a malformed item never drops `closed` IDs!
+struct ConcordConnectionDelta: Decodable {
     let opened: [ConcordConnectionItem]?
     let closed: [UInt64]?
     let counters: [ConcordConnectionCounter]?
+
+    enum CodingKeys: String, CodingKey {
+        case opened, closed, counters
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let lossyOpened = try? c.decodeIfPresent([LossyDecodableElement<ConcordConnectionItem>].self, forKey: .opened) {
+            opened = lossyOpened.compactMap(\.value)
+        } else {
+            opened = nil
+        }
+        closed = try? c.decodeIfPresent([UInt64].self, forKey: .closed)
+        counters = try? c.decodeIfPresent([ConcordConnectionCounter].self, forKey: .counters)
+    }
+}
+
+private enum LogSequenceGenerator {
+    private static let lock = NSLock()
+    private static var counter: UInt64 = 1
+
+    static func next() -> UInt64 {
+        lock.withLock {
+            let v = counter
+            counter &+= 1
+            return v
+        }
+    }
 }
 
 struct ConcordLogEntry: Codable, Identifiable, Equatable {
-    var id: String { "\(time)-\(level)-\(text.prefix(48))" }
+    let seq: UInt64
     let level: String
     let time: Int64
     let text: String
+
+    var id: UInt64 { seq }
+
+    var normalizedLevel: String {
+        let lower = level.lowercased()
+        return lower == "warn" ? "warning" : lower
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case seq, level, time, text
+    }
+
+    init(seq: UInt64 = LogSequenceGenerator.next(), level: String, time: Int64, text: String) {
+        self.seq = seq
+        self.level = level
+        self.time = time
+        if text.utf8.count > 2048 {
+            let prefixData = Data(text.utf8.prefix(2048))
+            self.text = String(decoding: prefixData, as: UTF8.self) + "…"
+        } else {
+            self.text = text
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedSeq = try c.decodeIfPresent(UInt64.self, forKey: .seq)
+        let rawLevel = try c.decode(String.self, forKey: .level)
+        let rawTime = (try? c.decode(Int64.self, forKey: .time)) ?? 0
+        let rawText = (try? c.decode(String.self, forKey: .text)) ?? ""
+        self.init(seq: decodedSeq ?? LogSequenceGenerator.next(), level: rawLevel, time: rawTime, text: rawText)
+    }
 }
 
 // MARK: - Rules, DNS Query, Outbound IP Probe & Core Stats DTOs
@@ -476,10 +724,17 @@ struct ConcordDnsRecord: Codable, Identifiable, Equatable {
     var recordTypeName: String {
         switch rtype {
         case 1: return "A"
+        case 2: return "NS"
         case 5: return "CNAME"
+        case 6: return "SOA"
+        case 12: return "PTR"
+        case 15: return "MX"
         case 16: return "TXT"
         case 28: return "AAAA"
+        case 33: return "SRV"
+        case 64: return "SVCB"
         case 65: return "HTTPS"
+        case 257: return "CAA"
         default: return "TYPE\(rtype)"
         }
     }
@@ -491,6 +746,18 @@ struct ConcordDnsQueryResult: Codable, Equatable {
     let authenticData: Bool
     let answers: [ConcordDnsRecord]
     let authorities: [ConcordDnsRecord]
+
+    var rcodeName: String {
+        switch rcode {
+        case 0: return "NOERROR (0)"
+        case 1: return "FORMERR (1)"
+        case 2: return "SERVFAIL (2)"
+        case 3: return "NXDOMAIN (3)"
+        case 4: return "NOTIMP (4)"
+        case 5: return "REFUSED (5)"
+        default: return "RCODE \(rcode)"
+        }
+    }
 }
 
 struct ConcordOutboundIpRaw: Codable, Equatable {
@@ -509,6 +776,20 @@ struct ConcordOutboundIpSummary: Equatable {
     var chains: [String]
     var error: String?
 
+    private static func isValidLiteralIP(_ candidate: String) -> Bool {
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 64 else { return false }
+        var v4 = in_addr()
+        if trimmed.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+            return true
+        }
+        var v6 = in6_addr()
+        if trimmed.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            return true
+        }
+        return false
+    }
+
     static func parse(from raw: ConcordOutboundIpRaw) -> ConcordOutboundIpSummary {
         if let err = raw.error, !err.isEmpty {
             return ConcordOutboundIpSummary(ip: "探测失败", country: nil, org: nil, delayMs: raw.delay, chains: raw.chains, error: err)
@@ -516,7 +797,21 @@ struct ConcordOutboundIpSummary: Equatable {
         let trimmed = raw.body.trimmingCharacters(in: .whitespacesAndNewlines)
         if let data = trimmed.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let ip = (obj["ip"] as? String) ?? (obj["query"] as? String) ?? trimmed
+            let candidateIP = ((obj["ip"] as? String) ?? (obj["query"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isValidLiteralIP(candidateIP) else {
+                let apiErr = (obj["error"] as? String)
+                    ?? (obj["message"] as? String)
+                    ?? "探测接口未返回有效 IP 地址"
+                return ConcordOutboundIpSummary(
+                    ip: "探测失败",
+                    country: nil,
+                    org: nil,
+                    delayMs: raw.delay,
+                    chains: raw.chains,
+                    error: apiErr
+                )
+            }
             let country = (obj["country"] as? String) ?? (obj["country_code"] as? String)
             var orgParts: [String] = []
             if let asn = obj["asn"] {
@@ -527,17 +822,18 @@ struct ConcordOutboundIpSummary: Equatable {
                 orgParts.append(orgName)
             }
             let org = orgParts.isEmpty ? nil : orgParts.joined(separator: " ")
-            return ConcordOutboundIpSummary(ip: ip, country: country, org: org, delayMs: raw.delay, chains: raw.chains, error: nil)
+            return ConcordOutboundIpSummary(ip: candidateIP, country: country, org: org, delayMs: raw.delay, chains: raw.chains, error: nil)
         }
-        // Fallback for Cloudflare /cdn-cgi/trace key=value format
+
+        // Cloudflare /cdn-cgi/trace key=value format
         var kv: [String: String] = [:]
         for line in trimmed.split(separator: "\n") {
             let parts = line.split(separator: "=", maxSplits: 1)
             if parts.count == 2 {
-                kv[String(parts[0])] = String(parts[1])
+                kv[String(parts[0]).trimmingCharacters(in: .whitespaces)] = String(parts[1]).trimmingCharacters(in: .whitespaces)
             }
         }
-        if let cfIP = kv["ip"] {
+        if let cfIP = kv["ip"], isValidLiteralIP(cfIP) {
             return ConcordOutboundIpSummary(
                 ip: cfIP,
                 country: kv["loc"],
@@ -547,8 +843,19 @@ struct ConcordOutboundIpSummary: Equatable {
                 error: nil
             )
         }
-        let fallbackIP = String(trimmed.prefix(64))
-        return ConcordOutboundIpSummary(ip: fallbackIP.isEmpty ? "未知" : fallbackIP, country: nil, org: nil, delayMs: raw.delay, chains: raw.chains, error: nil)
+
+        let firstLine = trimmed.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if isValidLiteralIP(firstLine) {
+            return ConcordOutboundIpSummary(ip: firstLine, country: nil, org: nil, delayMs: raw.delay, chains: raw.chains, error: nil)
+        }
+        return ConcordOutboundIpSummary(
+            ip: "探测失败",
+            country: nil,
+            org: nil,
+            delayMs: raw.delay,
+            chains: raw.chains,
+            error: "响应不是合法的 IP 地址（可能触发限流或网关拦截）"
+        )
     }
 }
 
@@ -640,7 +947,15 @@ struct ConcordMeshPeer: Codable, Identifiable, Equatable {
     let tx: UInt64
 
     var primaryIPv4: String? {
-        addrs.first { !$0.contains(":") } ?? addrs.first
+        addrs.first { !$0.contains(":") }
+    }
+
+    var primaryIPv6: String? {
+        addrs.first { $0.contains(":") }
+    }
+
+    var primaryAddress: String? {
+        primaryIPv4 ?? primaryIPv6
     }
 }
 
@@ -729,17 +1044,15 @@ struct ConcordModuleArgument: Codable, Identifiable, Equatable {
 }
 
 struct ConcordMitmIssue: Codable, Identifiable, Equatable {
-    var id: String { "\(index ?? 0)-\(message ?? detail ?? "issue")" }
+    var id: String { "\(index ?? 0)-\(kind ?? "")-\(message ?? "issue")" }
     let index: Int?
-    let text: String?
     let message: String?
-    let detail: String?
     let kind: String?
 }
 
 struct ConcordMitmLineEntry: Codable, Equatable {
     let index: Int?
-    let text: String?
+    let view: AnyCodableValue?
 }
 
 struct ConcordMitmModuleView: Codable {
@@ -752,6 +1065,8 @@ struct ConcordMitmModuleView: Codable {
     let views: [String: [ConcordMitmLineEntry]]
     let rules: [AnyCodableValue]
     let ruleSets: [AnyCodableValue]
+    let off: [ConcordMitmIssue]?
+    let ignored: [ConcordMitmLineEntry]?
 }
 
 struct ConcordMitmRefusedRule: Codable, Identifiable, Equatable {
@@ -772,10 +1087,29 @@ struct ConcordMitmModuleStatusList: Codable, Equatable {
     let modules: [ConcordMitmModuleStatus]
 }
 
+/// Matches upstream `MitmScriptOutput`: both `result` and `error` carry `skip_serializing_if = "String::is_empty"`,
+/// so Rust omits `"error"` when empty and omits `"result"` when empty!
 struct ConcordMitmScriptOutput: Codable, Equatable {
     let logs: [String]
     let result: String
     let error: String
+
+    enum CodingKeys: String, CodingKey {
+        case logs, result, error
+    }
+
+    init(logs: [String] = [], result: String = "", error: String = "") {
+        self.logs = logs
+        self.result = result
+        self.error = error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        logs = try c.decodeIfPresent([String].self, forKey: .logs) ?? []
+        result = try c.decodeIfPresent(String.self, forKey: .result) ?? ""
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+    }
 }
 
 struct ConcordMitmScriptRunResponse: Codable, Equatable {
@@ -891,20 +1225,198 @@ struct ConcordMitmBodyResult: Codable {
     let result: ConcordMitmBody?
 }
 
-struct AnyCodableValue: Codable, Equatable {
-    init() {}
+// MARK: - Standards-Compliant W3C HAR 1.2 Builder (Shared by App & PacketTunnel MCP)
+
+enum ConcordHarBuilder {
+    static func buildEntry(
+        summary: ConcordMitmExchangeSummary,
+        detail: ConcordMitmExchangeDetail?,
+        reqBody: ConcordMitmBody?,
+        respBody: ConcordMitmBody?,
+        includeBodies: Bool = true
+    ) -> [String: Any] {
+        var reqHeaders: [[String: String]] = []
+        var reqContentType: String?
+        var reqCookies: [[String: Any]] = []
+        if let hdrs = detail?.requestHeader {
+            for key in hdrs.keys.sorted() {
+                let lower = key.lowercased()
+                for val in hdrs[key] ?? [] {
+                    reqHeaders.append(["name": key, "value": val])
+                    if lower == "content-type" && reqContentType == nil {
+                        reqContentType = val
+                    } else if lower == "cookie" {
+                        for pair in val.split(separator: ";") {
+                            let kv = pair.split(separator: "=", maxSplits: 1)
+                            if kv.count == 2 {
+                                reqCookies.append([
+                                    "name": kv[0].trimmingCharacters(in: .whitespaces),
+                                    "value": kv[1].trimmingCharacters(in: .whitespaces)
+                                ])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        var respHeaders: [[String: String]] = []
+        var redirectURL = ""
+        var respCookies: [[String: Any]] = []
+        if let hdrs = detail?.responseHeader {
+            for key in hdrs.keys.sorted() {
+                let lower = key.lowercased()
+                for val in hdrs[key] ?? [] {
+                    respHeaders.append(["name": key, "value": val])
+                    if lower == "location" && redirectURL.isEmpty {
+                        redirectURL = val
+                    } else if lower == "set-cookie",
+                              let firstPart = val.split(separator: ";").first {
+                        let kv = firstPart.split(separator: "=", maxSplits: 1)
+                        if kv.count == 2 {
+                            respCookies.append([
+                                "name": kv[0].trimmingCharacters(in: .whitespaces),
+                                "value": kv[1].trimmingCharacters(in: .whitespaces)
+                            ])
+                        }
+                    }
+                }
+            }
+        }
+
+        let targetURL = detail?.url ?? summary.url
+        var queryItems: [[String: String]] = []
+        if let comps = URLComponents(string: targetURL), let items = comps.queryItems {
+            for item in items {
+                queryItems.append(["name": item.name, "value": item.value ?? ""])
+            }
+        }
+
+        let proto = detail?.proto ?? "HTTP/1.1"
+        var requestObj: [String: Any] = [
+            "method": detail?.method ?? summary.method,
+            "url": targetURL,
+            "httpVersion": proto,
+            "cookies": reqCookies,
+            "headers": reqHeaders,
+            "queryString": queryItems,
+            "headersSize": -1,
+            "bodySize": summary.requestSize
+        ]
+        if includeBodies, let qb = reqBody?.decodedData, !qb.isEmpty {
+            requestObj["postData"] = [
+                "mimeType": reqContentType ?? "application/octet-stream",
+                "text": String(data: qb, encoding: .utf8) ?? qb.base64EncodedString()
+            ]
+        }
+
+        var contentObj: [String: Any] = [
+            "size": summary.responseSize,
+            "mimeType": summary.contentType ?? "application/octet-stream"
+        ]
+        if includeBodies, let pb = respBody {
+            if let utf8 = pb.decodedData.flatMap({ String(data: $0, encoding: .utf8) }) {
+                contentObj["text"] = utf8
+            } else if !pb.data.isEmpty {
+                contentObj["text"] = pb.data
+                contentObj["encoding"] = "base64"
+            }
+        }
+
+        let waitMs = max(0, detail?.ttfb ?? summary.duration)
+        let receiveMs = max(0, summary.duration - waitMs)
+
+        return [
+            "startedDateTime": summary.start,
+            "time": max(0, summary.duration),
+            "request": requestObj,
+            "response": [
+                "status": summary.status,
+                "statusText": HTTPURLResponse.localizedString(forStatusCode: summary.status),
+                "httpVersion": proto,
+                "cookies": respCookies,
+                "headers": respHeaders,
+                "content": contentObj,
+                "redirectURL": redirectURL,
+                "headersSize": -1,
+                "bodySize": summary.responseSize
+            ],
+            "cache": [String: Any](),
+            "timings": [
+                "send": 0,
+                "wait": waitMs,
+                "receive": receiveMs
+            ]
+        ]
+    }
+
+    static func buildDocument(entries: [[String: Any]], creatorName: String) -> [String: Any] {
+        [
+            "log": [
+                "version": "1.2",
+                "creator": [
+                    "name": creatorName,
+                    "version": ConcordAppInfo.version
+                ],
+                "entries": entries
+            ]
+        ]
+    }
+}
+
+// MARK: - Lossless JSON Value Wrapper
+
+enum AnyCodableValue: Codable, Equatable {
+    case null
+    case bool(Bool)
+    case int(Int64)
+    case double(Double)
+    case string(String)
+    case array([AnyCodableValue])
+    case object([String: AnyCodableValue])
+
+    init() {
+        self = .null
+    }
+
     init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
-        if container.decodeNil() { return }
-        if (try? container.decode(Bool.self)) != nil { return }
-        if (try? container.decode(Int64.self)) != nil { return }
-        if (try? container.decode(Double.self)) != nil { return }
-        if (try? container.decode(String.self)) != nil { return }
-        if (try? container.decode([AnyCodableValue].self)) != nil { return }
-        if (try? container.decode([String: AnyCodableValue].self)) != nil { return }
+        if container.decodeNil() {
+            self = .null
+        } else if let b = try? container.decode(Bool.self) {
+            self = .bool(b)
+        } else if let i = try? container.decode(Int64.self) {
+            self = .int(i)
+        } else if let d = try? container.decode(Double.self) {
+            self = .double(d)
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else if let arr = try? container.decode([AnyCodableValue].self) {
+            self = .array(arr)
+        } else if let obj = try? container.decode([String: AnyCodableValue].self) {
+            self = .object(obj)
+        } else {
+            self = .null
+        }
     }
+
     func encode(to encoder: Encoder) throws {
         var container = encoder.singleValueContainer()
-        try container.encodeNil()
+        switch self {
+        case .null:
+            try container.encodeNil()
+        case .bool(let b):
+            try container.encode(b)
+        case .int(let i):
+            try container.encode(i)
+        case .double(let d):
+            try container.encode(d)
+        case .string(let s):
+            try container.encode(s)
+        case .array(let arr):
+            try container.encode(arr)
+        case .object(let obj):
+            try container.encode(obj)
+        }
     }
 }
