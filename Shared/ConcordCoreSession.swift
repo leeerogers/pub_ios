@@ -654,7 +654,8 @@ final class ConcordCoreSession: @unchecked Sendable {
                 return nil
             }
 
-            guard let (activeHandler, activeResync) = handler else { return }
+            guard let matchedHandler = handler else { return }
+            let (activeHandler, activeResync) = matchedHandler
             if !encodedEvents.isEmpty {
                 activeHandler(encodedEvents)
             }
