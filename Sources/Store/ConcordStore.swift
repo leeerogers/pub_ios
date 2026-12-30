@@ -2361,7 +2361,8 @@ final class ConcordStore: ObservableObject {
                 }
             }
 
-            while let (member, val) in await taskGroup.next() {
+            while let nextResult = await taskGroup.next() {
+                let (member, val) = nextResult
                 if let val {
                     pendingBatch[member] = val
                     if pendingBatch.count >= 8 {

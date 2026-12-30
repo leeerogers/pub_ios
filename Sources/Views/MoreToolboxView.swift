@@ -342,7 +342,7 @@ struct NetworkStackDiagView: View {
                     if let ip = store.outboundIpProbe {
                         LabeledContent("出口地址", value: ip.ip)
                             .font(.footnote.monospaced())
-                            .foregroundStyle(ip.error == nil ? .primary : .red)
+                            .foregroundStyle(ip.error == nil ? Color.primary : Color.red)
                         if let err = ip.error {
                             Text(err)
                                 .font(.caption)
